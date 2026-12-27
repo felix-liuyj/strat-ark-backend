@@ -10,6 +10,7 @@ from models.audit_log import (
     AuditStatusEnum,
 )
 from models.backtests import BacktestStatusEnum, BacktestTask
+from models.billing import CheckoutAttempt, StripeReceipt
 from models.bot import Bot, BotRunModeEnum, BotStatusEnum, BotTradeModeEnum
 from models.engine import (
     Engine,
@@ -101,6 +102,7 @@ __all__ = (
     "BotStatusEnum",
     "BotTradeModeEnum",
     "ChannelKindEnum",
+    "CheckoutAttempt",
     "Engine",
     "EngineKindEnum",
     "EngineOp",
@@ -143,6 +145,7 @@ __all__ = (
     "StrategyStatusEnum",
     "StrategyTypeEnum",
     "StrategyVersion",
+    "StripeReceipt",
     "Subscription",
     "SubscriptionStatusEnum",
     "SystemConfig",

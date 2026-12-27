@@ -4,8 +4,8 @@
 后台可编辑套餐元数据（落库 plans 表）并「同步到 Stripe」（创建 Product + Price 并回填价格 ID）。
 """
 
-from datetime import UTC, datetime, timedelta
-from typing import Any
+import asyncio
+from datetime import UTC, datetime
 
 from fastapi import Request
 from sqlalchemy import select
@@ -14,6 +14,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from configs import get_settings
 from forms.subscription import ChangePlanForm, PlanUpdateForm
 from libs.auth.permissions import PermissionChecker
+from libs.billing_events import accept_event
+from libs.checkout import checkout
+from libs.handler.exceptions import AppServiceException
 from libs.integrations import billing
 from libs.logger import logger
 from libs.sso import AUTH_INVALID_MESSAGE
@@ -23,7 +26,6 @@ from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum
 from models.subscription import (
     BillingCycleEnum,
     Invoice,
-    InvoiceStatusEnum,
     Plan,
     Subscription,
     SubscriptionStatusEnum,
@@ -56,9 +58,6 @@ __all__ = (
     "SyncPlanToStripeViewModel",
     "UpdatePlanViewModel",
 )
-
-# 套餐顺序：用于判定升级 / 降级方向（与前端 PLAN_ORDER 对齐）。
-_PLAN_ORDER: dict[PlanEnum, int] = {PlanEnum.FREE: 0, PlanEnum.PRO: 1, PlanEnum.TEAM: 2}
 
 # 用量维度展示标签 i18n key。
 _USAGE_LABELS: dict[UsageMetricEnum, str] = {
@@ -112,134 +111,6 @@ async def _get_plan(db: AsyncSession, code: PlanEnum) -> Plan | None:
     return await db.scalar(select(Plan).where(Plan.code == code))
 
 
-def _subscription_unit_price(plan: Plan, cycle: BillingCycleEnum) -> float:
-    if cycle == BillingCycleEnum.YEARLY:
-        return float(plan.price_yearly_per_month)
-    return float(plan.price_monthly)
-
-
-def _subscription_period_end(now: datetime, cycle: BillingCycleEnum) -> datetime:
-    period_days = 365 if cycle == BillingCycleEnum.YEARLY else 30
-    return now + timedelta(days=period_days)
-
-
-async def _cancel_active_subscriptions(
-    db: AsyncSession, user_id: int, now: datetime, *, except_id: int | None = None
-) -> None:
-    actives = (
-        await db.scalars(
-            select(Subscription).where(
-                Subscription.user_id == user_id,
-                Subscription.status == SubscriptionStatusEnum.ACTIVE,
-            )
-        )
-    ).all()
-    for sub in actives:
-        if except_id is not None and sub.id == except_id:
-            continue
-        sub.status = SubscriptionStatusEnum.CANCELED
-        sub.canceled_at = now
-
-
-async def _get_subscription_by_stripe_id(db: AsyncSession, stripe_subscription_id: str | None) -> Subscription | None:
-    if not stripe_subscription_id:
-        return None
-    return await db.scalar(
-        select(Subscription).where(Subscription.stripe_subscription_id == stripe_subscription_id)
-    )
-
-
-def _as_dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
-def _invoice_metadata(invoice: Any) -> dict[str, Any]:
-    details = _as_dict(invoice.get("subscription_details"))
-    return _as_dict(details.get("metadata")) or _as_dict(invoice.get("metadata"))
-
-
-def _invoice_subscription_id(invoice: Any) -> str | None:
-    subscription_id = invoice.get("subscription")
-    if subscription_id:
-        return str(subscription_id)
-    parent = _as_dict(invoice.get("parent"))
-    details = _as_dict(parent.get("subscription_details"))
-    value = details.get("subscription")
-    return str(value) if value else None
-
-
-def _plan_from_metadata(metadata: dict[str, Any]) -> PlanEnum | None:
-    try:
-        return PlanEnum(str(metadata.get("plan") or ""))
-    except ValueError:
-        return None
-
-
-async def _apply_subscription_change(
-    db: AsyncSession,
-    user: User,
-    plan: Plan,
-    cycle: BillingCycleEnum,
-    *,
-    stripe_subscription_id: str | None = None,
-    write_invoice: bool = True,
-) -> Subscription:
-    """本地应用套餐变更：撤销旧 active 订阅 → 写新 active 订阅(+可选已支付发票) → 更新 users.plan。
-
-    用于 Stripe Webhook 激活订阅；发票由 invoice.paid 事件单独落地、带托管 PDF 链接。
-    """
-    now = datetime.now(UTC)
-    unit_price = _subscription_unit_price(plan, cycle)
-    period_end = _subscription_period_end(now, cycle)
-    existing = await _get_subscription_by_stripe_id(db, stripe_subscription_id)
-    if existing is not None:
-        await _cancel_active_subscriptions(db, user.id, now, except_id=existing.id)
-        existing.plan_code = plan.code
-        existing.billing_cycle = cycle
-        existing.status = SubscriptionStatusEnum.ACTIVE
-        existing.unit_price = unit_price
-        existing.started_at = existing.started_at or now
-        existing.current_period_end = existing.current_period_end or period_end
-        existing.canceled_at = None
-        user.plan = plan.code
-        await db.commit()
-        await db.refresh(existing)
-        return existing
-
-    await _cancel_active_subscriptions(db, user.id, now)
-    subscription = Subscription(
-        user_id=user.id,
-        plan_code=plan.code,
-        billing_cycle=cycle,
-        status=SubscriptionStatusEnum.ACTIVE,
-        unit_price=unit_price,
-        started_at=now,
-        current_period_end=period_end,
-        stripe_subscription_id=stripe_subscription_id,
-    )
-    db.add(subscription)
-    await db.flush()
-    if write_invoice:
-        invoice_no = f"INV-{now.strftime('%Y%m')}-{now.strftime('%d%H%M%S')}"
-        db.add(
-            Invoice(
-                user_id=user.id,
-                subscription_id=subscription.id,
-                invoice_no=invoice_no,
-                plan_code=plan.code,
-                item="subscription.invoice.subscription",
-                amount=unit_price,
-                currency="USD",
-                status=InvoiceStatusEnum.PAID,
-                issued_at=now,
-            )
-        )
-    user.plan = plan.code
-    await db.commit()
-    await db.refresh(subscription)
-    return subscription
-
-
 class ListPlansViewModel(BaseViewModel):
     """套餐目录（free / pro / team），公开可读，无需登录。"""
 
@@ -282,9 +153,7 @@ class GetCurrentSubscriptionViewModel(BaseViewModel):
 
         plan = await _get_plan(self.db, user.plan)
         unit_price = float(plan.price_monthly) if plan else 0.0
-        self.operating_successfully(
-            _build_current_subscription(user.plan, sub, fallback_unit_price=unit_price)
-        )
+        self.operating_successfully(_build_current_subscription(user.plan, sub, fallback_unit_price=unit_price))
 
 
 class ListUsageViewModel(BaseViewModel):
@@ -348,9 +217,7 @@ class ListInvoicesViewModel(BaseViewModel):
 
         invoices = (
             await self.db.scalars(
-                select(Invoice)
-                .where(Invoice.user_id == int(self.checker.user_id))
-                .order_by(Invoice.id.desc())
+                select(Invoice).where(Invoice.user_id == int(self.checker.user_id)).order_by(Invoice.id.desc())
             )
         ).all()
         self.operating_successfully([self._build_invoice(i) for i in invoices])
@@ -376,9 +243,7 @@ class DownloadInvoiceViewModel(BaseViewModel):
     audit_resource = "invoice"
     audit_enabled = True
 
-    def __init__(
-        self, request: Request, db: AsyncSession, invoice_id: int, checker: PermissionChecker
-    ) -> None:
+    def __init__(self, request: Request, db: AsyncSession, invoice_id: int, checker: PermissionChecker) -> None:
         super().__init__(request=request)
         self.invoice_id = invoice_id
         self.checker = checker
@@ -392,7 +257,7 @@ class DownloadInvoiceViewModel(BaseViewModel):
         if invoice is None or invoice.user_id != int(self.checker.user_id):
             self.not_found("发票不存在")
             return
-        if not invoice.external_url:
+        if not billing.stripe_hosted_url(invoice.external_url):
             self.not_found("发票文件暂不可用")
             return
 
@@ -462,7 +327,8 @@ class CancelSubscriptionViewModel(BaseViewModel):
         await super().before()
         self.checker.require_auth()
 
-        user = await self.db.get(User, int(self.checker.user_id))
+        # 串行化同一账号的取消、结账与回调。
+        user = await self.db.get(User, int(self.checker.user_id), with_for_update=True)
         if user is None:
             self.unauthorized(AUTH_INVALID_MESSAGE)
             return
@@ -474,24 +340,29 @@ class CancelSubscriptionViewModel(BaseViewModel):
                 )
             )
         ).all()
-        if not actives and user.plan == PlanEnum.FREE:
-            self.nothing_changed()
+        if not actives:
+            if user.plan == PlanEnum.FREE:
+                self.nothing_changed()
+            else:
+                self.operating_failed("找不到可取消的订阅，请先核对客户门户记录")
             return
 
         for sub in actives:
             if not sub.stripe_subscription_id:
                 continue
-            if not billing.stripe_api_enabled():
+            if not billing.stripe_enabled():
                 self.system_error("支付服务未配置，无法安全取消 Stripe 订阅")
                 return
             try:
-                billing.cancel_subscription(sub.stripe_subscription_id)
+                await asyncio.to_thread(
+                    billing.cancel_subscription, sub.stripe_subscription_id, user.stripe_customer_id
+                )
             except Exception as exc:
-                logger.error(f"stripe 订阅取消失败({sub.stripe_subscription_id}): {exc}")
+                logger.error(f"Stripe 订阅取消未确认 {type(exc).__name__}")
                 self.system_error("取消订阅失败，请稍后重试或通过客户门户操作")
                 return
 
-        now = datetime.now(UTC)
+        now = datetime.now(UTC).replace(tzinfo=None)
         for sub in actives:
             sub.status = SubscriptionStatusEnum.CANCELED
             sub.canceled_at = now
@@ -518,7 +389,7 @@ class CreateCheckoutViewModel(BaseViewModel):
         self.checker.require_auth()
 
         target = self.form.targetPlan
-        user = await self.db.get(User, int(self.checker.user_id))
+        user = await self.db.get(User, int(self.checker.user_id), with_for_update=True)
         if user is None:
             self.unauthorized(AUTH_INVALID_MESSAGE)
             return
@@ -535,33 +406,18 @@ class CreateCheckoutViewModel(BaseViewModel):
 
         cycle = self.form.billingCycle
         if not billing.stripe_enabled():
-            self.illegal_parameters("Stripe 结账未完整配置，缺少 STRIPE_SECRET_KEY 或 STRIPE_WEBHOOK_SECRET")
+            self.illegal_parameters("结账服务未启用，请联系管理员")
             return
-        price_id = plan.stripe_price_yearly_id if cycle == BillingCycleEnum.YEARLY else plan.stripe_price_monthly_id
-        if not price_id:
-            self.illegal_parameters("该套餐 / 计费周期尚未同步到 Stripe，请先在后台同步")
+        try:
+            checkout_url = await checkout(self.db, user, plan, cycle)
+        except AppServiceException as exc:
+            self.illegal_parameters(exc.message)
             return
-
-        customer_id = billing.ensure_customer(
-            customer_id=user.stripe_customer_id,
-            email=user.email,
-            name=user.display_name,
-            user_id=str(user.id),
-        )
-        if customer_id != user.stripe_customer_id:
-            user.stripe_customer_id = customer_id
-            await self.db.commit()
-        base = get_settings().frontend_base_url
-        _session_id, checkout_url = billing.create_checkout_session(
-            customer_id=customer_id,
-            price_id=price_id,
-            success_url=f"{base}/user?billing=success",
-            cancel_url=f"{base}/pricing?billing=cancel",
-            metadata={"userId": str(user.id), "plan": target.value, "cycle": cycle.value},
-        )
-        self.operating_successfully(
-            CheckoutResponseData(mode="checkout", checkoutUrl=checkout_url, subscription=None)
-        )
+        except Exception as exc:
+            logger.warning(f"Stripe 结账未确认 {type(exc).__name__}")
+            self.operating_failed("无法确认结账状态，请刷新套餐与用量后重试")
+            return
+        self.operating_successfully(CheckoutResponseData(mode="checkout", checkoutUrl=checkout_url, subscription=None))
 
 
 class CreatePortalViewModel(BaseViewModel):
@@ -586,10 +442,16 @@ class CreatePortalViewModel(BaseViewModel):
         if not user.stripe_customer_id:
             self.illegal_parameters("当前账户无可管理的 Stripe 订阅")
             return
-        portal_url = billing.create_billing_portal_session(
-            customer_id=user.stripe_customer_id,
-            return_url=f"{get_settings().frontend_base_url}/user",
-        )
+        try:
+            portal_url = await asyncio.to_thread(
+                billing.create_billing_portal_session,
+                customer_id=user.stripe_customer_id,
+                return_url=f"{get_settings().frontend_base_url}/user?tab=plan&billing=portal",
+            )
+        except Exception as exc:
+            logger.warning(f"Stripe 客户门户未确认 {type(exc).__name__}")
+            self.operating_failed("无法打开客户门户，请稍后重试")
+            return
         self.operating_successfully(PortalResponseData(portalUrl=portal_url))
 
 
@@ -604,125 +466,22 @@ class StripeWebhookViewModel(BaseViewModel):
 
     async def before(self) -> None:
         await super().before()
+        if not billing.stripe_enabled():
+            self.system_error("结账服务未启用")
+            return
         try:
             event = billing.construct_webhook_event(self.payload, self.sig_header)
         except Exception as exc:
-            logger.warning(f"stripe webhook 验签失败: {exc}")
-            self.illegal_parameters("Webhook 验签失败")  # 路由层映射为 HTTP 400：密钥配错时 Stripe 侧可见失败
+            logger.warning(f"Stripe 回调验签失败 {type(exc).__name__}")
+            self.illegal_parameters("Webhook 验签失败")
             return
         try:
-            await self._dispatch(event)
+            await accept_event(self.db, event)
         except Exception as exc:
-            # 路由层映射为 HTTP 500，交给 Stripe 指数退避重试自愈瞬态故障；
-            # 会话随请求回滚，处理器重放安全（订阅按 stripe_subscription_id，发票按 invoice_no 去重）。
-            logger.error(f"stripe webhook 处理异常: {exc}")
+            logger.error(f"Stripe 回调处理未完成 {type(exc).__name__}")
             self.system_error("Webhook 处理失败")
             return
         self.operating_successfully({"received": True})
-
-    async def _dispatch(self, event: Any) -> None:
-        event_type = str(event["type"])
-        obj = event["data"]["object"]
-        if event_type == "checkout.session.completed":
-            await self._on_checkout_completed(obj)
-        elif event_type in ("customer.subscription.updated", "customer.subscription.deleted"):
-            await self._on_subscription_change(obj, deleted=event_type.endswith("deleted"))
-        elif event_type in ("invoice.paid", "invoice.payment_succeeded"):
-            await self._on_invoice_paid(obj)
-
-    async def _on_checkout_completed(self, session: Any) -> None:
-        metadata = session.get("metadata") or {}
-        user_id = metadata.get("userId")
-        if not user_id:
-            return
-        user = await self.db.get(User, int(user_id))
-        if user is None:
-            return
-        customer = session.get("customer")
-        if customer:
-            user.stripe_customer_id = str(customer)
-        try:
-            plan_enum = PlanEnum(metadata.get("plan", ""))
-        except ValueError:
-            await self.db.commit()
-            return
-        plan = await _get_plan(self.db, plan_enum)
-        if plan is None:
-            await self.db.commit()
-            return
-        cycle_value = metadata.get("cycle", "monthly")
-        cycle = BillingCycleEnum.YEARLY if cycle_value == BillingCycleEnum.YEARLY.value else BillingCycleEnum.MONTHLY
-        sub_id = session.get("subscription")
-        if not sub_id:
-            await self.db.commit()
-            return
-        await _apply_subscription_change(
-            self.db,
-            user,
-            plan,
-            cycle,
-            stripe_subscription_id=str(sub_id),
-            write_invoice=False,
-        )
-
-    async def _on_subscription_change(self, sub: Any, *, deleted: bool) -> None:
-        sub_id = sub.get("id")
-        if not sub_id:
-            return
-        local = await self.db.scalar(select(Subscription).where(Subscription.stripe_subscription_id == str(sub_id)))
-        if local is None:
-            return
-        user = await self.db.get(User, local.user_id)
-        period_end = sub.get("current_period_end")
-        if not period_end:
-            # API 2025-03-31.basil 起该字段从 Subscription 顶层移至 items.data[].current_period_end
-            items = (sub.get("items") or {}).get("data") or []
-            period_end = items[0].get("current_period_end") if items else None
-        if period_end:
-            local.current_period_end = datetime.fromtimestamp(int(period_end), UTC)
-        status = str(sub.get("status") or "")
-        if deleted or status in ("canceled", "unpaid", "incomplete_expired"):
-            local.status = SubscriptionStatusEnum.CANCELED
-            local.canceled_at = datetime.now(UTC)
-            if user is not None:
-                user.plan = PlanEnum.FREE
-        elif status in ("active", "trialing", "past_due"):
-            local.status = SubscriptionStatusEnum.ACTIVE
-        await self.db.commit()
-
-    async def _on_invoice_paid(self, inv: Any) -> None:
-        customer = inv.get("customer")
-        if not customer:
-            return
-        user = await self.db.scalar(select(User).where(User.stripe_customer_id == str(customer)))
-        if user is None:
-            return
-        invoice_no = str(inv.get("number") or inv.get("id") or "")
-        if not invoice_no:
-            return
-        existing = await self.db.scalar(select(Invoice).where(Invoice.invoice_no == invoice_no))
-        if existing is not None:
-            return  # 幂等：同一发票号不重复落地。
-        local_subscription = await _get_subscription_by_stripe_id(self.db, _invoice_subscription_id(inv))
-        metadata_plan = _plan_from_metadata(_invoice_metadata(inv))
-        amount = float(inv.get("amount_paid", 0) or 0) / 100.0
-        currency = str(inv.get("currency") or "usd").upper()
-        external_url = billing.stripe_hosted_url(inv.get("hosted_invoice_url") or inv.get("invoice_pdf"))
-        self.db.add(
-            Invoice(
-                user_id=user.id,
-                subscription_id=local_subscription.id if local_subscription else None,
-                invoice_no=invoice_no,
-                plan_code=metadata_plan or (local_subscription.plan_code if local_subscription else user.plan),
-                item="subscription.invoice.subscription",
-                amount=amount,
-                currency=currency,
-                status=InvoiceStatusEnum.PAID,
-                issued_at=datetime.now(UTC),
-                external_url=external_url,
-            )
-        )
-        await self.db.commit()
 
 
 class _AdminSubscriptionViewModel(BaseViewModel):
@@ -758,11 +517,14 @@ class UpdatePlanViewModel(_AdminSubscriptionViewModel):
         await super().before()
         if not self._require_admin():
             return
-        plan = await _get_plan(self.db, self.code)
+        plan = await self.db.scalar(select(Plan).where(Plan.code == self.code).with_for_update())
         if plan is None:
             self.not_found("套餐不存在")
             return
         form = self.form
+        if self.code == PlanEnum.FREE and (form.priceMonthly or form.priceYearlyPerMonth):
+            self.illegal_parameters("免费套餐价格必须为零")
+            return
         plan.name = form.name
         plan.tagline = form.tagline
         plan.price_monthly = form.priceMonthly
@@ -776,7 +538,7 @@ class UpdatePlanViewModel(_AdminSubscriptionViewModel):
         plan.sort_order = form.sortOrder
         await self.db.commit()
         await self.db.refresh(plan)
-        self.set_audit_resource_id(plan.code.value)
+        self.set_audit_resource_id(str(plan.code))
         self.operating_successfully(_build_plan_response(plan))
 
 
@@ -800,7 +562,7 @@ class SyncPlanToStripeViewModel(_AdminSubscriptionViewModel):
         if not billing.stripe_api_enabled():
             self.system_error("支付服务未配置（缺少 STRIPE_SECRET_KEY）")
             return
-        plan = await _get_plan(self.db, self.code)
+        plan = await self.db.scalar(select(Plan).where(Plan.code == self.code).with_for_update())
         if plan is None:
             self.not_found("套餐不存在")
             return
@@ -808,9 +570,10 @@ class SyncPlanToStripeViewModel(_AdminSubscriptionViewModel):
             self.illegal_parameters("免费套餐无需同步到 Stripe")
             return
 
-        result = billing.sync_plan_to_stripe(
-            code=plan.code.value,
-            name=f"StratArk {plan.code.value.upper()}",
+        result = await asyncio.to_thread(
+            billing.sync_plan_to_stripe,
+            code=str(plan.code),
+            name=f"StratArk {str(plan.code).upper()}",
             price_monthly=float(plan.price_monthly),
             price_yearly_per_month=float(plan.price_yearly_per_month),
             product_id=plan.stripe_product_id,
@@ -822,6 +585,6 @@ class SyncPlanToStripeViewModel(_AdminSubscriptionViewModel):
         plan.stripe_price_yearly_id = result["price_yearly_id"]
         await self.db.commit()
         await self.db.refresh(plan)
-        self.set_audit_resource_id(plan.code.value)
+        self.set_audit_resource_id(str(plan.code))
         self.set_audit_metadata("stripeProductId", str(plan.stripe_product_id))
         self.operating_successfully(_build_plan_response(plan))

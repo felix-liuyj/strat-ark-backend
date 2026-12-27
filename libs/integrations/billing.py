@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -23,11 +24,15 @@ __all__ = (
     "create_billing_portal_session",
     "create_checkout_session",
     "ensure_customer",
+    "expire_checkout",
+    "retrieve_checkout",
+    "retrieve_subscription",
     "stripe_api_enabled",
     "stripe_enabled",
     "stripe_hosted_url",
     "stripe_webhook_enabled",
     "sync_plan_to_stripe",
+    "verify_price",
 )
 
 _STRIPE_API_VERSION = "2026-02-25.clover"
@@ -41,6 +46,8 @@ def stripe_hosted_url(value: object) -> str | None:
         return None
     parsed = urlsplit(text)
     hostname = (parsed.hostname or "").lower()
+    if parsed.username or parsed.password or parsed.port not in (None, 443):
+        return None
     if parsed.scheme != "https" or not (
         hostname == _STRIPE_ROOT_DOMAIN or hostname.endswith(f".{_STRIPE_ROOT_DOMAIN}")
     ):
@@ -100,6 +107,7 @@ def create_checkout_session(
     success_url: str,
     cancel_url: str,
     metadata: dict[str, str],
+    request_id: str,
 ) -> tuple[str, str]:
     """创建订阅模式 Checkout 会话，返回 (session_id, checkout_url)。"""
     _init_stripe()
@@ -112,21 +120,61 @@ def create_checkout_session(
         metadata=metadata,
         subscription_data={"metadata": metadata},
         allow_promotion_codes=True,
+        idempotency_key=f"checkout-{request_id}",
     )
-    return str(session["id"]), _require_stripe_hosted_url(session.get("url"))
+    return str(session["id"]), _require_stripe_hosted_url(session["url"])
 
 
-def cancel_subscription(subscription_id: str) -> None:
+def verify_price(price_id: str, product: str, amount: int, interval: str) -> None:
+    _init_stripe()
+    price = stripe.Price.retrieve(price_id).to_dict()
+    recurring = price.get("recurring") or {}
+    if (
+        price["product"] != product
+        or price["currency"] != "usd"
+        or price["unit_amount"] != amount
+        or not price["active"]
+        or recurring.get("interval") != interval
+        or recurring.get("interval_count") != 1
+    ):
+        raise RuntimeError("套餐价格尚未同步")
+
+
+def expire_checkout(session_id: str) -> None:
+    _init_stripe()
+    result = stripe.checkout.Session.expire(session_id)
+    if result["id"] != session_id or result["status"] != "expired":
+        raise RuntimeError("结账状态未确认")
+
+
+def retrieve_checkout(session_id: str) -> dict[str, Any]:
+    _init_stripe()
+    return stripe.checkout.Session.retrieve(session_id).to_dict()
+
+
+def retrieve_subscription(subscription_id: str) -> dict[str, Any]:
+    _init_stripe()
+    return stripe.Subscription.retrieve(subscription_id, expand=["latest_invoice"]).to_dict()
+
+
+def cancel_subscription(subscription_id: str, customer_id: str | None) -> None:
     """立即取消 Stripe 订阅（本地取消前调用，避免本地降级后 Stripe 继续扣费）。"""
     _init_stripe()
-    stripe.Subscription.cancel(subscription_id)
+    current = retrieve_subscription(subscription_id)
+    if not customer_id or current["customer"] != customer_id or current["id"] != subscription_id:
+        raise ValueError("订阅归属未确认")
+    if current["status"] == "canceled":
+        return
+    result = stripe.Subscription.cancel(subscription_id)
+    if result["id"] != subscription_id or result["status"] != "canceled":
+        raise RuntimeError("未能确认订阅已取消")
 
 
 def create_billing_portal_session(*, customer_id: str, return_url: str) -> str:
     """创建 Customer Portal 会话（管理订阅 / 支付方式 / 发票），返回门户 URL。"""
     _init_stripe()
     session = stripe.billing_portal.Session.create(customer=customer_id, return_url=return_url)
-    return _require_stripe_hosted_url(session.get("url"))
+    return _require_stripe_hosted_url(session["url"])
 
 
 def construct_webhook_event(payload: bytes, sig_header: str) -> Any:
@@ -135,7 +183,7 @@ def construct_webhook_event(payload: bytes, sig_header: str) -> Any:
     webhook_secret = get_settings().STRIPE_WEBHOOK_SECRET
     if not webhook_secret:
         raise RuntimeError("缺少 STRIPE_WEBHOOK_SECRET")
-    return stripe.Webhook.construct_event(payload, sig_header, webhook_secret)
+    return stripe.Webhook.construct_event(payload, sig_header, webhook_secret).to_dict()
 
 
 def _ensure_price(
@@ -152,17 +200,17 @@ def _ensure_price(
     if unit_amount <= 0:
         return None
     if existing_id:
-        try:
-            existing = stripe.Price.retrieve(existing_id)
-            recurring = existing.get("recurring") or {}
-            if (
-                int(existing.get("unit_amount") or 0) == unit_amount
-                and recurring.get("interval") == interval
-                and existing.get("active")
-            ):
-                return existing_id
-        except Exception as exc:
-            logger.warning(f"stripe price retrieve 失败({existing_id})，将新建: {exc}")
+        existing = stripe.Price.retrieve(existing_id).to_dict()
+        recurring = existing.get("recurring") or {}
+        if (
+            existing.get("unit_amount") == unit_amount
+            and existing.get("currency") == currency
+            and existing.get("product") == product_id
+            and recurring.get("interval") == interval
+            and recurring.get("interval_count") == 1
+            and existing.get("active")
+        ):
+            return existing_id
     price = stripe.Price.create(
         product=product_id,
         unit_amount=unit_amount,
@@ -173,7 +221,7 @@ def _ensure_price(
         try:
             stripe.Price.modify(existing_id, active=False)
         except Exception as exc:
-            logger.warning(f"归档旧 stripe price 失败({existing_id}): {exc}")
+            logger.warning(f"归档旧 Stripe 价格失败 {type(exc).__name__}")
     return str(price["id"])
 
 
@@ -199,8 +247,8 @@ def sync_plan_to_stripe(
     else:
         product = stripe.Product.create(name=name, metadata={"planCode": code})
     resolved_product_id = str(product["id"])
-    monthly_amount = round(float(price_monthly) * 100)
-    yearly_amount = round(float(price_yearly_per_month) * 12 * 100)
+    monthly_amount = round(Decimal(str(price_monthly)) * 100)
+    yearly_amount = round(Decimal(str(price_yearly_per_month)) * 1200)
     return {
         "product_id": resolved_product_id,
         "price_monthly_id": _ensure_price(resolved_product_id, price_monthly_id, monthly_amount, currency, "month"),
