@@ -361,9 +361,12 @@ async def run_market_analysis(symbol: str, timeframe: str, *, gateway: GatewayCo
 
 
 async def review_signal(
-    symbol: str, direction: str, confidence: float, risk_level: str, *, gateway: GatewayConfig
+    symbol: str, direction: str, confidence: float, risk_level: str, *, gateway: GatewayConfig,
+    prices: tuple[float | None, float | None, float | None] | None = None,
 ) -> SignalReviewResult:
     prompt = f"复核 {symbol} 的 {direction} 信号，置信度 {confidence}，风险 {risk_level}。"
+    if prices:
+        prompt += f"入场、止损、止盈依次为 {prices}。未提供的数据保持未知。"
     report = await _analyze(prompt, _Signal, gateway)
     return SignalReviewResult(
         report.recommendation,

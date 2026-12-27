@@ -16,7 +16,7 @@ from libs.integrations import trading_agents
 from models.ai import AgentReport, AgentReportTypeEnum
 from models.backtests import BacktestStatusEnum, BacktestTask
 from models.engine import EngineKindEnum, get_engine_connection_config
-from models.signals import Signal
+from models.signals import Signal, SignalStatusEnum
 from responses.ai import AgentOpinionData, AgentReportData, AgentReportSummaryData
 from view_models.common.base import BaseViewModel
 
@@ -167,15 +167,18 @@ class ReviewSignalViewModel(BaseViewModel):
         await super().before()
         self.checker.require_auth()
 
-        signal = await self.db.get(Signal, self.form.signalId)
-        if signal is None or signal.user_id != int(self.checker.user_id):
-            self.not_found("信号不存在")
+        signal = await self.db.scalar(select(Signal).where(
+            Signal.id == self.form.signalId, Signal.user_id == int(self.checker.user_id)
+        ).with_for_update(skip_locked=True))
+        if signal is None or signal.status != SignalStatusEnum.GENERATED:
+            self.operating_failed("信号不可复核或正在处理，请刷新查看最新状态")
             return
 
         try:
             result = await trading_agents.review_signal(
                 symbol=signal.symbol,
                 direction=signal.direction,
+                prices=(signal.entry_price, signal.stop_loss, signal.take_profit),
                 confidence=signal.confidence,
                 risk_level=signal.risk_level,
                 gateway=await _load_gateway(self.db),
@@ -196,6 +199,7 @@ class ReviewSignalViewModel(BaseViewModel):
             agents=_serialize_agents(result.agents),
             signal_id=signal.id,
         )
+        signal.status = SignalStatusEnum.REVIEWED
         self.db.add(report)
         await self.db.commit()
         await self.db.refresh(report)

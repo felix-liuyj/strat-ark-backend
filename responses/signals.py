@@ -28,5 +28,7 @@ class SignalData(ApiResponseModel):
     takeProfit: float | None = Field(None, description="止盈价")
     riskLevel: SignalRiskLevelEnum = Field(..., description="风险等级")
     status: SignalStatusEnum = Field(..., description="状态")
+    reviewSummary: str | None = Field(None, description="最近一次本人复核摘要")
+    reviewRecommendation: str | None = Field(None, description="复核建议")
     note: str | None = Field(None, description="备注")
     createdAt: datetime = Field(..., description="生成时间")

@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, Path, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from forms.signals import SignalCreateForm
+from forms.signals import SignalCreateForm, SignalExecutionForm
 from libs.auth.permissions import PermissionChecker, get_permission_checker
 from libs.ctrl.db import get_db
 from libs.response import BaseResponseModel, create_response
@@ -106,14 +106,15 @@ async def reject_signal(
 @router.post(
     "/signals/{signal_id}/execute",
     response_model=BaseResponseModel[SignalData],
-    summary="执行信号",
-    description="将已批准信号状态变更为 Executed，仅允许从 Approved 迁移。",
+    summary="人工登记信号执行状态",
+    description="仅登记本人已确认执行的信号，不向交易所发送订单。",
     tags=["StratArk/信号中心"],
 )
 async def execute_signal(
     request: Request,
+    form: SignalExecutionForm,
     signal_id: int = Path(..., description="信号 ID"),
     checker: PermissionChecker = Depends(get_permission_checker),
     db: AsyncSession = Depends(get_db),
 ) -> BaseResponseModel:
-    return await create_response(ExecuteSignalViewModel, request, db, signal_id=signal_id, checker=checker)
+    return await create_response(ExecuteSignalViewModel, request, db, signal_id=signal_id, form=form, checker=checker)
