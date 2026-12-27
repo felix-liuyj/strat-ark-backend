@@ -12,10 +12,10 @@ from libs.auth.permissions import PermissionChecker
 from libs.equity_history import read_history
 from libs.handler.exceptions import AppServiceException
 from libs.integrations import freqtrade as ft
+from libs.notification_inbox import inbox_for
 from models.ai import AgentReport, AgentReportTypeEnum
 from models.bot import Bot, BotRunModeEnum, BotStatusEnum
 from models.exchange import ExchangeAccount
-from models.notification import Notification
 from models.risk import RiskEvent, RiskRule, RiskRuleTypeEnum
 from models.signals import Signal
 from models.strategy import Strategy
@@ -299,15 +299,8 @@ def _risk_limit(rule: RiskRule) -> DashboardRiskLimitResponseData:
 
 
 async def _count_notifications(db: AsyncSession, user_id: int) -> int:
-    stmt = (
-        select(func.count())
-        .select_from(Notification)
-        .where(
-            Notification.user_id == user_id,
-            Notification.is_read.is_(False),
-        )
-    )
-    return int(await db.scalar(stmt) or 0)
+    inbox = await inbox_for(db, user_id)
+    return await inbox.unread(db)
 
 
 async def _count_risk_events(db: AsyncSession, user_id: int) -> int:

@@ -79,6 +79,11 @@ def validate_config(channel_type: str, config: dict[str, object]) -> str | None:
     """校验渠道配置完整性，返回缺失字段提示；完整则返回 None。"""
     if channel_type in ("sms", "apppush") or channel_type not in _REQUIRED_CONFIG_FIELDS:
         return "尚未连接发送服务，请选择其他渠道"
+    if channel_type == "web":
+        if config.get("retention", "forever") not in ("30d", "90d", "forever"):
+            return "请选择通知显示时长"
+        if any(type(config.get(key, False)) is not bool for key in ("desktop", "sound")):
+            return "请重新选择通知方式"
     for field in _REQUIRED_CONFIG_FIELDS[channel_type]:
         value = config.get(field)
         if not isinstance(value, str) or value.strip() in ("", "***"):

@@ -5,7 +5,7 @@
 """
 
 from fastapi import Request
-from sqlalchemy import func, select, update
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from forms.notification import (
@@ -17,6 +17,7 @@ from forms.notification import (
 )
 from libs.auth.permissions import PermissionChecker
 from libs.integrations import notifier
+from libs.notification_inbox import inbox_for
 from libs.secure_config import (
     NOTIFICATION_SENSITIVE_CONFIG_KEYS,
     decrypt_sensitive_config,
@@ -129,7 +130,8 @@ class ListNotificationsViewModel(BaseViewModel):
         self.checker.require_auth()
         user_id = int(self.checker.user_id)
 
-        stmt = select(Notification).where(Notification.user_id == user_id)
+        inbox = await inbox_for(self.db, user_id)
+        stmt = select(Notification).where(*inbox.filters())
         if self.notif_type:
             stmt = stmt.where(Notification.notif_type == self.notif_type)
         if self.unread_only:
@@ -137,11 +139,7 @@ class ListNotificationsViewModel(BaseViewModel):
         stmt = stmt.order_by(Notification.created_at.desc(), Notification.id.desc())
 
         items = (await self.db.scalars(stmt)).all()
-        unread_total = await self.db.scalar(
-            select(func.count())
-            .select_from(Notification)
-            .where(Notification.user_id == user_id, Notification.is_read.is_(False))
-        )
+        unread_total = await inbox.unread(self.db)
         self.operating_successfully(
             NotificationListResponseData(
                 unreadCount=int(unread_total or 0),
@@ -230,9 +228,10 @@ class MarkAllNotificationsReadViewModel(BaseViewModel):
     async def before(self) -> None:
         await super().before()
         self.checker.require_auth()
+        inbox = await inbox_for(self.db, int(self.checker.user_id))
         result = await self.db.execute(
             update(Notification)
-            .where(Notification.user_id == int(self.checker.user_id), Notification.is_read.is_(False))
+            .where(*inbox.filters(), Notification.is_read.is_(False))
             .values(is_read=True)
         )
         await self.db.commit()

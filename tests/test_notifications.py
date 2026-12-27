@@ -1,6 +1,7 @@
 """通知订阅隔离、回读、渠道版本和真实响应语义。"""
 
 import unittest
+from datetime import UTC, datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
@@ -16,7 +17,10 @@ from libs.integrations import notifier
 from libs.notification_events import _publish
 from models.notification import Notification, NotificationChannel, NotificationSubscription
 from models.user import User
+from view_models.dashboard import _count_notifications
+from view_models.navigation import _build_counts
 from view_models.notification import (
+    ListNotificationsViewModel,
     MarkAllNotificationsReadViewModel,
     MarkNotificationReadViewModel,
     SendChannelTestViewModel,
@@ -41,6 +45,32 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
         session.commit()
         self.send = self.enterContext(patch.object(httpx.Client, "send"))
         self.enterContext(patch.object(notifier.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 443))]))
+
+    async def test_inbox_window_aligned_with_badges_and_bulk_read(self) -> None:
+        channel = NotificationChannel(
+            user_id=1, channel_kind="web", is_enabled=True, config={"retention": "30d", "sound": True, "desktop": True},
+        )
+        prior = Notification(user_id=1, created_at=datetime.now(UTC).replace(tzinfo=None) - timedelta(days=40))
+        recent = Notification(user_id=1)
+        self.session.add_all([channel, prior, recent, Notification(user_id=2)])
+        self.session.commit()
+        feed = ListNotificationsViewModel(self.request, self.db, self.checker, None, False)
+        await feed.before()
+        self.assertEqual([item.id for item in feed.data.items], [recent.id])
+        counts = await _build_counts(self.db, 1)
+        self.assertEqual(counts.latestUnreadId, recent.id)
+        self.assertTrue(counts.desktopAlerts and counts.soundAlerts)
+        self.assertEqual(counts.notifications, feed.data.unreadCount)
+        self.assertEqual(await _count_notifications(self.db, 1), 1)
+        await MarkAllNotificationsReadViewModel(self.request, self.db, self.checker).before()
+        self.assertFalse(prior.is_read)
+        channel.config = {"retention": "90d"}
+        self.session.commit()
+        await feed.before()
+        self.assertEqual(feed.data.unreadCount, 1)
+        self.assertEqual(len(feed.data.items), 2)
+        self.assertIsNotNone(notifier.validate_config("web", {"desktop": "false"}))
+        self.assertIsNotNone(notifier.validate_config("web", {"retention": "invalid"}))
 
     async def test_repeat_reads_and_updated_count(self) -> None:
         rows = [Notification(user_id=i) for i in [1, 1, 2]]

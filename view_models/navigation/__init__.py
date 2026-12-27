@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.auth.permissions import PermissionChecker
+from libs.notification_inbox import inbox_for
 from models.bot import Bot, BotStatusEnum
 from models.notification import Notification
 from models.signals import Signal, SignalStatusEnum
@@ -34,10 +35,18 @@ class GetNavigationCountsViewModel(BaseViewModel):
 
 
 async def _build_counts(db: AsyncSession, user_id: int) -> NavigationCountsResponseData:
+    inbox = await inbox_for(db, user_id)
+    row = await db.execute(
+        select(func.count(), func.max(Notification.id)).where(*inbox.filters(), Notification.is_read.is_(False))
+    )
+    unread, latest = row.one()
     return NavigationCountsResponseData(
         signals=await _count_pending_signals(db, user_id),
         bots=await _count_running_bots(db, user_id),
-        notifications=await _count_unread_notifications(db, user_id),
+        notifications=unread,
+        latestUnreadId=latest or 0,
+        desktopAlerts=inbox.desktop,
+        soundAlerts=inbox.sound,
     )
 
 
@@ -57,7 +66,3 @@ async def _count_pending_signals(db: AsyncSession, user_id: int) -> int:
 
 async def _count_running_bots(db: AsyncSession, user_id: int) -> int:
     return await _count_rows(db, Bot, Bot.user_id == user_id, Bot.status == BotStatusEnum.RUNNING)
-
-
-async def _count_unread_notifications(db: AsyncSession, user_id: int) -> int:
-    return await _count_rows(db, Notification, Notification.user_id == user_id, Notification.is_read.is_(False))
