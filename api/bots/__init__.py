@@ -264,7 +264,7 @@ async def get_bot_logs(
     "/bots/{bot_id}/ai-summary",
     response_model=BaseResponseModel[BotAiSummaryResponseData],
     summary="机器人 AI 摘要",
-    description="返回该机器人的 TradingAgents AI 投研摘要；未配置 AI 网关时返回明确失败。",
+    description="返回首个交易对及对应周期的最近一份本人市场分析摘要。",
     tags=_TAGS,
 )
 async def get_bot_ai_summary(

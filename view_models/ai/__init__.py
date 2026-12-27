@@ -26,6 +26,7 @@ __all__ = (
     "ListReportsViewModel",
     "ReviewBacktestReportViewModel",
     "ReviewSignalViewModel",
+    "save_backtest_review",
 )
 
 
@@ -43,7 +44,7 @@ def _serialize_agents(agents: list[trading_agents.AgentOpinion]) -> list[dict[st
 
 
 async def _load_gateway(db: AsyncSession) -> trading_agents.GatewayConfig:
-    """LLM 网关配置：管理员经引擎管理页落库的 tradingagents 连接配置优先，env 回退。"""
+    """LLM 网关配置：管理员经引擎管理页落库的 tradingagents 连接配置。"""
     connection_config = await get_engine_connection_config(db, EngineKindEnum.TRADINGAGENTS)
     return trading_agents.resolve_gateway_config(connection_config)
 
@@ -54,7 +55,7 @@ def _build_summary(report: AgentReport) -> AgentReportSummaryData:
         reportType=AgentReportTypeEnum(report.report_type),
         symbol=report.symbol,
         timeframe=report.timeframe,
-        signal=report.signal,
+        signal=(report.structured or {}).get("verdict", report.signal),
         confidence=report.confidence,
         riskLevel=report.risk_level,
         createdAt=report.created_at,
@@ -69,7 +70,7 @@ def _build_report(report: AgentReport) -> AgentReportData:
         symbol=report.symbol,
         timeframe=report.timeframe,
         marketState=report.market_state,
-        signal=report.signal,
+        signal=structured.get("verdict", report.signal),
         confidence=report.confidence,
         riskLevel=report.risk_level,
         entryZone=structured.get("entryZone", []),
@@ -81,6 +82,9 @@ def _build_report(report: AgentReport) -> AgentReportData:
         agents=[AgentOpinionData(**a) for a in (report.agents or [])],
         signalId=report.signal_id,
         backtestTaskId=report.backtest_task_id,
+        strength=structured.get("strength"),
+        weakness=structured.get("weakness"),
+        suggestion=structured.get("suggestion"),
         createdAt=report.created_at,
     )
 
@@ -199,6 +203,29 @@ class ReviewSignalViewModel(BaseViewModel):
         self.operating_successfully(_build_report(report))
 
 
+async def save_backtest_review(
+    db: AsyncSession, task: BacktestTask, result: trading_agents.BacktestReviewResult,
+) -> AgentReport:
+    """两个入口在同一事务中写入最新复盘和完整历史，月度用量按历史统计。"""
+    details = {
+        "verdict": result.verdict,
+        "strength": result.strength,
+        "weakness": result.weakness,
+        "suggestion": result.suggestion,
+    }
+    agents = _serialize_agents(result.agents)
+    task.ai_review = details | {"summary": result.summary, "agents": agents}
+    report = AgentReport(
+        user_id=task.user_id, report_type=AgentReportTypeEnum.BACKTEST_REVIEW,
+        symbol=task.symbol, timeframe=task.timeframe, signal=None, summary=result.summary,
+        structured=details, agents=agents, backtest_task_id=task.id,
+    )
+    db.add(report)
+    await db.commit()
+    await db.refresh(report)
+    return report
+
+
 class ReviewBacktestReportViewModel(BaseViewModel):
     """回测复盘：对指定回测任务调多智能体网关复盘并落库。"""
 
@@ -241,26 +268,7 @@ class ReviewBacktestReportViewModel(BaseViewModel):
         except trading_agents.GatewayUnavailableError as exc:
             self.operating_failed(str(exc))
             return
-        report = AgentReport(
-            user_id=int(self.checker.user_id),
-            report_type=AgentReportTypeEnum.BACKTEST_REVIEW,
-            symbol=task.symbol,
-            timeframe=task.timeframe,
-            signal=result.verdict,
-            confidence=0.0,
-            risk_level=None,
-            summary=result.summary,
-            structured={
-                "strength": result.strength,
-                "weakness": result.weakness,
-                "suggestion": result.suggestion,
-            },
-            agents=_serialize_agents(result.agents),
-            backtest_task_id=task.id,
-        )
-        self.db.add(report)
-        await self.db.commit()
-        await self.db.refresh(report)
+        report = await save_backtest_review(self.db, task, result)
 
         self.operating_successfully(_build_report(report))
 
@@ -287,7 +295,7 @@ class ListReportsViewModel(BaseViewModel):
         statement = select(AgentReport).where(AgentReport.user_id == int(self.checker.user_id))
         if self.report_type:
             statement = statement.where(AgentReport.report_type == self.report_type)
-        statement = statement.order_by(AgentReport.created_at.desc())
+        statement = statement.order_by(AgentReport.created_at.desc(), AgentReport.id.desc())
 
         reports = (await self.db.scalars(statement)).all()
         self.operating_successfully([_build_summary(r) for r in reports])

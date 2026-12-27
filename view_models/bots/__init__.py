@@ -25,10 +25,10 @@ from forms.bot import BotActionForm, BotCreateForm, BotSettingsUpdateForm, BotUp
 from libs.auth.permissions import PermissionChecker
 from libs.crypto import decrypt_text, encrypt_text
 from libs.integrations import freqtrade as freqtrade_service
-from libs.integrations import trading_agents
 from libs.integrations.freqtrade import FreqtradeUnavailableError
 from libs.totp import consume_code
 from models.account import PlanEnum
+from models.ai import AgentReport, AgentReportTypeEnum
 from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum, AuditLog, AuditStatusEnum
 from models.backtests import BacktestStatusEnum, BacktestTask
 from models.bot import Bot, BotRunModeEnum, BotStatusEnum, BotTradeModeEnum
@@ -36,6 +36,7 @@ from models.engine import EngineKindEnum, get_engine_connection_config
 from models.exchange import ExchangeAccount, ExchangePermissionEnum, ExchangeStatusEnum
 from models.risk import RiskEvent, RiskEventLevelEnum
 from models.settings import SystemConfig, SystemConfigGroupEnum
+from models.signals import Signal, SignalStatusEnum
 from models.strategy import Strategy
 from models.user import User
 from responses.bot import (
@@ -1020,7 +1021,7 @@ class GetBotLogsViewModel(_AuthedBotViewModel):
 
 
 class GetBotAiSummaryViewModel(_AuthedBotViewModel):
-    """AI 投研摘要 + 信号一致性（TradingAgents 网关）。"""
+    """只读最近同交易对、同周期的本人研报，不隐式调用模型。"""
 
     def __init__(self, request: Request, db: AsyncSession, checker: PermissionChecker, bot_id: int) -> None:
         super().__init__(request=request, db=db, checker=checker)
@@ -1038,31 +1039,46 @@ class GetBotAiSummaryViewModel(_AuthedBotViewModel):
             self.illegal_parameters("机器人未配置交易对，无法生成 AI 摘要")
             return
         symbol = str(bot.pairs[0])
-        gateway = trading_agents.resolve_gateway_config(
-            await get_engine_connection_config(self.db, EngineKindEnum.TRADINGAGENTS)
-        )
-        try:
-            summary = await trading_agents.run_market_analysis(symbol, bot.timeframe, gateway=gateway)
-        except trading_agents.GatewayUnavailableError as exc:
-            self.operating_failed(str(exc))
+        summary = await self.db.scalar(select(AgentReport).where(
+            AgentReport.user_id == bot.user_id, AgentReport.symbol == symbol,
+            AgentReport.timeframe == bot.timeframe, AgentReport.report_type == AgentReportTypeEnum.MARKET_ANALYSIS,
+        ).order_by(AgentReport.id.desc()).limit(1))
+        if summary is None:
+            self.not_found("暂无该交易对和周期的研报，请先运行市场分析")
             return
+        signal = await self.db.scalar(select(Signal.direction).where(
+            Signal.user_id == bot.user_id, Signal.symbol == symbol, Signal.strategy_id == bot.strategy_id,
+            Signal.status.in_((SignalStatusEnum.GENERATED, SignalStatusEnum.REVIEWED, SignalStatusEnum.APPROVED)),
+        ).order_by(Signal.id.desc()).limit(1))
+        side = await self._side(bot, symbol)
         headline = summary.summary.split("。", 1)[0].strip() or summary.summary[:80]
         self.operating_successfully(
             BotAiSummaryResponseData(
-                trend=summary.market_state,
+                reportId=summary.id, generatedAt=summary.created_at,
+                trend=summary.market_state or "",
                 headline=headline,
                 narrative=summary.summary,
                 alignment=BotSignalAlignmentResponseData(
-                    aiRecommendation=summary.signal,
+                    aiRecommendation=summary.signal or "",
                     aiConfidence=summary.confidence,
-                    strategySignal="unavailable",
-                    botDirection=str(bot.run_mode),
-                    aligned=False,
-                    riskLevel=summary.risk_level,
-                    suggestedAction="策略实时信号源未接入，仅展示 AI 研判",
+                    strategySignal=signal or "",
+                    botDirection=side,
+                    aligned=bool(side and side == signal == summary.signal),
+                    riskLevel=summary.risk_level or "",
+                    suggestedAction="",
                 ),
             )
         )
+
+    async def _side(self, bot: Bot, symbol: str) -> str:
+        creds = _instance_credentials(bot)
+        if bot.status != BotStatusEnum.RUNNING or creds is None:
+            return ""
+        try:
+            positions = await freqtrade_service.fetch_positions(creds)
+        except FreqtradeUnavailableError:
+            return ""
+        return next((str(p.side).lower() for p in positions if p.pair == symbol), "")
 
 
 class GetBotRiskStatusViewModel(_AuthedBotViewModel):

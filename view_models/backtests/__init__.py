@@ -30,6 +30,7 @@ from responses.backtests import (
     EquityPointData,
     PairReturnData,
 )
+from view_models.ai import save_backtest_review
 from view_models.common.base import BaseViewModel
 
 __all__ = (
@@ -385,24 +386,7 @@ class ReviewBacktestViewModel(BaseViewModel):
         except trading_agents.GatewayUnavailableError as exc:
             self.operating_failed(str(exc))
             return
-        task.ai_review = {
-            "verdict": review.verdict,
-            "strength": review.strength,
-            "weakness": review.weakness,
-            "suggestion": review.suggestion,
-            "summary": review.summary,
-            "agents": [
-                {
-                    "role": a.role.value,
-                    "name": a.name,
-                    "stance": a.stance,
-                    "summary": a.summary,
-                    "points": a.points,
-                }
-                for a in review.agents
-            ],
-        }
-        await self.db.commit()
+        await save_backtest_review(self.db, task, review)
         await self.db.refresh(task)
 
         self.operating_successfully(_build_detail(task))

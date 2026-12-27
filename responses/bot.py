@@ -4,6 +4,8 @@
 实盘开启、交易记录、持仓、日志、AI 摘要、风控状态。
 """
 
+from datetime import datetime
+
 from pydantic import Field
 
 from libs.schema import ApiResponseModel
@@ -119,6 +121,8 @@ class BotSignalAlignmentResponseData(ApiResponseModel):
 
 
 class BotAiSummaryResponseData(ApiResponseModel):
+    reportId: int = Field(..., description="关联研报")
+    generatedAt: datetime = Field(..., description="报告时间")
     trend: str = Field(..., description="趋势判断，例如 Trend ↑")
     headline: str = Field(..., description="一句话结论")
     narrative: str = Field(..., description="投研摘要正文")

@@ -56,5 +56,8 @@ class AgentReportData(ApiResponseModel):
     summary: str = Field(..., description="综合摘要")
     agents: list[AgentOpinionData] = Field(default_factory=list, description="八类 Agent 观点")
     signalId: int | None = Field(None, description="关联信号 ID")
+    strength: str | None = Field(None, description="回测优势")
+    weakness: str | None = Field(None, description="回测不足")
+    suggestion: str | None = Field(None, description="回测改进建议")
     backtestTaskId: int | None = Field(None, description="关联回测任务 ID")
     createdAt: datetime = Field(..., description="生成时间")

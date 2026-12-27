@@ -29,6 +29,7 @@ __all__ = (
     "TradeTick",
     "build_candles",
     "build_spark",
+    "candle_seconds",
     "get_heatmap",
     "get_market_overview",
     "get_order_book",
@@ -40,11 +41,12 @@ __all__ = (
 )
 
 # K 线周期白名单（与 Binance klines interval 对齐，前端周期切换器同源）。
-VALID_CANDLE_INTERVALS: tuple[str, ...] = ("1m", "15m", "1h", "4h", "1d")
+VALID_CANDLE_INTERVALS: tuple[str, ...] = ("1m", "5m", "15m", "1h", "4h", "1d")
 
 # 各周期对应的时间步长（K 线时间轴校验与处理用）。
 _INTERVAL_STEP: dict[str, timedelta] = {
     "1m": timedelta(minutes=1),
+    "5m": timedelta(minutes=5),
     "15m": timedelta(minutes=15),
     "1h": timedelta(hours=1),
     "4h": timedelta(hours=4),
@@ -299,6 +301,10 @@ async def get_ticker(symbol: str, with_spark: bool = False) -> MarketTicker | No
     if ticker is not None and with_spark:
         ticker.spark = await build_spark(canonical)
     return ticker
+
+
+def candle_seconds(interval: str) -> int:
+    return int(_INTERVAL_STEP[interval].total_seconds())
 
 
 def _normalize_interval(interval: str) -> str:
