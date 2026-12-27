@@ -4,7 +4,7 @@ from collections.abc import AsyncGenerator
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, MetaData, func, text
+from sqlalchemy import Connection, DateTime, MetaData, func, inspect, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.schema import CreateSchema
@@ -79,35 +79,30 @@ def new_async_session() -> AsyncSession:
     return _SessionLocal()
 
 
-async def _ensure_schema_exists_async() -> None:
-    schema = _get_default_schema()
-    if schema is None or schema == "public":
+# 并发启动时，schema 和空库建表共用一把事务锁，提交或回滚都会自动释放。
+_INIT_DB_ADVISORY_LOCK_KEY = 4781921
+
+
+def _initialize_tables(connection: Connection) -> None:
+    existing = set(inspect(connection).get_table_names(schema=Base.metadata.schema))
+    if not existing:
+        Base.metadata.create_all(connection)
         return
-    async with engine.begin() as connection:
-        await connection.execute(CreateSchema(schema, if_not_exists=True))
-
-
-# 多 worker(gunicorn/uvicorn 多进程)并发启动时,建表 + schema 兼容 ALTER 都是 DDL(需
-# AccessExclusiveLock),并发执行会互相死锁(worker A 持表1锁等表2、worker B 持表2锁等表1 →
-# "deadlock detected" → Application startup failed)。用 PG **会话级 advisory lock** 把整段
-# 初始化串行化:同一时刻只有一个 worker 跑 DDL/seed,其余阻塞等待,待其完成后再跑(此时
-# CREATE/ALTER ... IF NOT EXISTS 均为空操作)。lock 在连接关闭/进程退出时自动释放,不会卡死。
-_INIT_DB_ADVISORY_LOCK_KEY = 4781921  # 固定 key,跨 worker 一致即可
+    required = {table.name for table in Base.metadata.tables.values()}
+    if required - existing:
+        raise RuntimeError("当前数据库缺少应用所需的表，请核对目标库并先执行 Alembic 迁移")
 
 
 async def init_db() -> None:
-    """建表;多 worker 启动用 PG advisory lock 串行化,避免 DDL 死锁。"""
+    """仅空库初始化表结构，存量库由部署流程负责迁移。"""
     import models  # noqa: F401 — 触发 models 包内所有子模块的 SQLAlchemy 表注册
 
-    await _ensure_schema_exists_async()
-    async with engine.connect() as lock_conn:
-        # 阻塞直到取得 advisory lock(其它 worker 正在初始化时在此等待),取得后独占执行下面的 DDL。
-        await lock_conn.execute(text("SELECT pg_advisory_lock(:k)"), {"k": _INIT_DB_ADVISORY_LOCK_KEY})
-        try:
-            async with engine.begin() as connection:
-                await connection.run_sync(Base.metadata.create_all)
-        finally:
-            await lock_conn.execute(text("SELECT pg_advisory_unlock(:k)"), {"k": _INIT_DB_ADVISORY_LOCK_KEY})
+    async with engine.begin() as connection:
+        await connection.execute(text("SELECT pg_advisory_xact_lock(:k)"), {"k": _INIT_DB_ADVISORY_LOCK_KEY})
+        schema = Base.metadata.schema
+        if schema and schema != "public":
+            await connection.execute(CreateSchema(schema, if_not_exists=True))
+        await connection.run_sync(_initialize_tables)
 
 
 async def scalars_all(db: AsyncSession, statement: Executable) -> list[Any]:
