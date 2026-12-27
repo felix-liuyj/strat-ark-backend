@@ -19,7 +19,7 @@ from libs.auth.permissions import PermissionChecker
 from libs.auth.session import block_legacy_refresh
 from libs.crypto import decrypt_text, encrypt_text
 from libs.integrations.oauth_login import VerifiedOAuthIdentity, exchange_oauth_code
-from libs.totp import generate_secret, provisioning_uri, verify_code
+from libs.totp import consume_code, generate_secret, provisioning_uri, verify_code
 from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum
 from models.oauth_identity import OAuthIdentity
 from models.settings import SystemConfig, SystemConfigGroupEnum
@@ -612,7 +612,11 @@ class UpdateTwoFactorViewModel(BaseViewModel):
             state["pendingSecretCipher"] = None
             state["totpEnabled"] = False
 
-        # requireForLiveActions 可独立调整（不涉及密钥校验）。
+        elif currently_enabled and state.get("requireForLiveActions", True) and not self.form.requireForLiveActions:
+            active = decrypt_text(state.get("secretCipher"))
+            if not active or not await consume_code(user_id, active, self.form.totpCode or ""):
+                self.illegal_parameters("关闭实盘验证需输入当前验证码")
+                return
         state["requireForLiveActions"] = self.form.requireForLiveActions
         await _save_two_factor(self.db, user_id, state)
 

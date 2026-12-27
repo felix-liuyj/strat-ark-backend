@@ -41,7 +41,7 @@ class UpdateTwoFactorForm(ApiFormModel):
     """更新两步验证（2FA）。
 
     开启 / 关闭 TOTP 必须携带 totpCode（用当前绑定的 secret 校验通过才生效，先经
-    /user/two-factor/setup 获取绑定二维码）；仅调整 requireForLiveActions 时 totpCode 可省略。
+    /user/two-factor/setup 获取绑定二维码）；已绑定时取消实盘验证也需要当前验证码。
     """
 
     totpEnabled: bool = Body(..., embed=True, description="身份验证器 App (TOTP) 是否开启")

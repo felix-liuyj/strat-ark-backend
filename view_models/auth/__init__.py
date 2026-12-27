@@ -42,7 +42,7 @@ from libs.email import EmailController
 from libs.integrations.oauth_login import VerifiedOAuthIdentity, exchange_oauth_code
 from libs.response import ResponseStatusCodeEnum
 from libs.sso import AUTH_INVALID_MESSAGE
-from libs.totp import verify_code
+from libs.totp import consume_code
 from libs.upload_rules import validate_oss_url
 from models.account import UserTypeEnum
 from models.oauth_identity import OAuthIdentity
@@ -361,12 +361,8 @@ class LoginVerificationViewModel(BaseViewModel):
             self.unauthorized(AUTH_INVALID_MESSAGE)
             return
         secret = decrypt_text(state.get("secretCipher"))
-        if not state.get("totpEnabled") or not secret or not verify_code(secret, self.form.totpCode):
+        if not state.get("totpEnabled") or not secret or not await consume_code(user.id, secret, self.form.totpCode):
             self.unauthorized("验证码无效，请重新登录")
-            return
-        used = hashlib.sha256(f"{user.id}:{stamp}:{self.form.totpCode}".encode()).hexdigest()
-        if not await redis_cache.set(_challenge_key(f"used:{used}"), "1", nx=True, ex=90):
-            self.unauthorized("该验证码已使用，请等待下一个验证码后重新登录")
             return
         self.operating_successfully(await _issue_session(user, self.db, self.request))
 

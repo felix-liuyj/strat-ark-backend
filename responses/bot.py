@@ -66,7 +66,7 @@ class BotLifecycleResponseData(ApiResponseModel):
     id: int = Field(..., description="机器人 ID")
     status: BotStatusEnum = Field(..., description="操作后状态")
     runtimeStatus: str = Field(..., description="容器运行时状态")
-    containerRef: str = Field(..., description="容器引用")
+    containerRef: str | None = Field(..., description="容器引用")
     message: str = Field(..., description="结果文案")
 
 

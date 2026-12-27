@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, Path, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from forms.bot import BotCreateForm, BotSettingsUpdateForm, BotUpdateForm
+from forms.bot import BotActionForm, BotCreateForm, BotSettingsUpdateForm, BotUpdateForm
 from libs.auth.permissions import PermissionChecker, get_permission_checker
 from libs.ctrl.db import get_db
 from libs.response import BaseResponseModel, create_response
@@ -151,11 +151,12 @@ async def delete_bot(
 )
 async def start_bot(
     request: Request,
+    form: BotActionForm | None = None,
     bot_id: int = Path(..., description="机器人 ID"),
     checker: PermissionChecker = Depends(get_permission_checker),
     db: AsyncSession = Depends(get_db),
 ) -> BaseResponseModel:
-    return await create_response(StartBotViewModel, request, db, checker=checker, bot_id=bot_id)
+    return await create_response(StartBotViewModel, request, db, checker=checker, bot_id=bot_id, form=form)
 
 
 @router.post(
@@ -183,27 +184,29 @@ async def stop_bot(
 )
 async def restart_bot(
     request: Request,
+    form: BotActionForm | None = None,
     bot_id: int = Path(..., description="机器人 ID"),
     checker: PermissionChecker = Depends(get_permission_checker),
     db: AsyncSession = Depends(get_db),
 ) -> BaseResponseModel:
-    return await create_response(RestartBotViewModel, request, db, checker=checker, bot_id=bot_id)
+    return await create_response(RestartBotViewModel, request, db, checker=checker, bot_id=bot_id, form=form)
 
 
 @router.post(
     "/bots/{bot_id}/live-enable",
     response_model=BaseResponseModel[BotLiveEnableResponseData],
     summary="开启实盘（强确认）",
-    description="提交实盘授权；启动实例时仍会校验套餐、2FA、API Key 权限与风控条件。",
+    description="停止后切换实盘授权，启用时校验明确确认、套餐、两步验证和账户权限。",
     tags=_TAGS,
 )
 async def enable_bot_live(
     request: Request,
+    form: BotActionForm | None = None,
     bot_id: int = Path(..., description="机器人 ID"),
     checker: PermissionChecker = Depends(get_permission_checker),
     db: AsyncSession = Depends(get_db),
 ) -> BaseResponseModel:
-    return await create_response(EnableBotLiveViewModel, request, db, checker=checker, bot_id=bot_id)
+    return await create_response(EnableBotLiveViewModel, request, db, checker=checker, bot_id=bot_id, form=form)
 
 
 @router.get(

@@ -5,7 +5,7 @@ freqtrade 实例容器（一个 bot 一个容器）。设计要点：
 
 - 独占 docker.sock（backend 不直连 Docker，权限隔离）；
 - 凭证只经容器环境变量注入（FREQTRADE__* 原生覆盖机制），不落盘、不入日志；
-- 实例共享只读 user_data 卷（基础 config + 策略文件），交易 db 走容器内 tmpfs；
+- 实例共享只读 user_data 卷（基础 config + 策略文件），交易库按机器人和运行模式隔离持久化；
 - 实例容器带 ``stratark.bot`` label，列表 / 对账按 label 过滤；
 - ORCHESTRATOR_TOKEN 未配置直接拒绝启动（无匿名访问）。
 """
@@ -53,6 +53,7 @@ class InstanceInfo(BaseModel):
     status: str
     health: str
     startedAt: str | None = None
+    persistent: bool = False
 
 
 def _instance_info(container) -> InstanceInfo:
@@ -60,6 +61,7 @@ def _instance_info(container) -> InstanceInfo:
     health = (state.get("Health") or {}).get("Status", "none")
     return InstanceInfo(
         ref=container.name,
+        persistent=(container.labels or {}).get("stratark.storage") == "persistent",
         status=container.status,
         health=health,
         startedAt=state.get("StartedAt"),
@@ -72,7 +74,7 @@ def _get_container(ref: str):
         container = client.containers.get(ref)
     except NotFound as exc:
         raise HTTPException(status_code=404, detail=f"instance {ref} not found") from exc
-    if BOT_LABEL not in (container.labels or {}):
+    if container.name != ref or (container.labels or {}).get(BOT_LABEL) != ref:
         # 只允许操作编排器自己创建的实例容器，避免误伤平台其它服务。
         raise HTTPException(status_code=404, detail=f"instance {ref} not found")
     return container
@@ -99,17 +101,26 @@ def get_instance(ref: str) -> InstanceInfo:
 @app.post("/instances", dependencies=[Depends(require_token)])
 def create_instance(payload: CreateInstanceRequest) -> InstanceInfo:
     client = _client()
-    # 同名容器存在即先销毁重建（start 携带最新配置与凭证）。
+    # 不销毁运行中或归属不符的容器。停止后重建仍沿用该机器人同模式的数据卷。
     try:
         existing = client.containers.get(payload.ref)
-        if BOT_LABEL in (existing.labels or {}):
-            existing.remove(force=True)
+        if existing.name != payload.ref or (existing.labels or {}).get(BOT_LABEL) != payload.ref:
+            raise HTTPException(status_code=409, detail="实例名称冲突")
+        if existing.status not in {"exited", "created"}:
+            raise HTTPException(status_code=409, detail="请先确认原实例已停止")
+        existing.remove()
     except NotFound:
         pass
 
     env = dict(payload.env)
-    # 交易 db 进容器 tmpfs：实例重建即重置（live 成交以交易所为准）。
-    env.setdefault("FREQTRADE__DB_URL", "sqlite:////tmp/tradesv3.sqlite")
+    mode = "live" if env.get("FREQTRADE__DRY_RUN") == "false" else "dry"
+    state_volume = f"{USERDATA_VOLUME}-{payload.ref}-{mode}"
+    env.update({
+        "FREQTRADE__INITIAL_STATE": "stopped",
+        "FREQTRADE__DB_URL": "sqlite:////freqtrade/user_data/tradesv3.sqlite",
+        "FREQTRADE__STRATEGY_PATH": "/freqtrade/seed/strategies",
+        "FREQTRADE__LOGFILE": "/tmp/freqtrade.log",
+    })
     try:
         container = client.containers.run(
             image=payload.image or INSTANCE_IMAGE_DEFAULT,
@@ -117,17 +128,20 @@ def create_instance(payload: CreateInstanceRequest) -> InstanceInfo:
             command=[
                 "trade",
                 "--config",
-                "/freqtrade/user_data/config.json",
+                "/freqtrade/seed/config.json",
                 "--strategy",
                 payload.strategy,
             ],
             environment=env,
-            labels={BOT_LABEL: payload.ref},
+            labels={BOT_LABEL: payload.ref, "stratark.storage": "persistent"},
             network=INSTANCE_NETWORK,
-            volumes={USERDATA_VOLUME: {"bind": "/freqtrade/user_data", "mode": "ro"}},
+            volumes={
+                USERDATA_VOLUME: {"bind": "/freqtrade/seed", "mode": "ro"},
+                state_volume: {"bind": "/freqtrade/user_data", "mode": "rw"},
+            },
             tmpfs={"/tmp": ""},
             detach=True,
-            restart_policy={"Name": "unless-stopped"},
+            restart_policy={"Name": "no"},
             read_only=True,
             user="1000:1000",
             security_opt=["no-new-privileges:true"],
@@ -136,7 +150,7 @@ def create_instance(payload: CreateInstanceRequest) -> InstanceInfo:
             pids_limit=200,
         )
     except APIError as exc:
-        raise HTTPException(status_code=502, detail=f"docker run failed: {exc.explanation or exc}") from exc
+        raise HTTPException(status_code=502, detail="无法创建实例，请检查引擎配置") from exc
     container.reload()
     return _instance_info(container)
 
@@ -168,5 +182,5 @@ def restart_instance(ref: str) -> InstanceInfo:
 @app.delete("/instances/{ref}", dependencies=[Depends(require_token)])
 def remove_instance(ref: str) -> dict:
     container = _get_container(ref)
-    container.remove(force=True)
+    container.remove()
     return {"ok": True}

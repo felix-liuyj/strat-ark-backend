@@ -12,6 +12,7 @@ trades / positions / logs 走实例自身 REST。编排器未配置或调用失�
 
 import asyncio
 import json
+import re
 import secrets
 from typing import Any
 
@@ -20,16 +21,20 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from forms.bot import BotCreateForm, BotSettingsUpdateForm, BotUpdateForm
+from forms.bot import BotActionForm, BotCreateForm, BotSettingsUpdateForm, BotUpdateForm
 from libs.auth.permissions import PermissionChecker
 from libs.crypto import decrypt_text, encrypt_text
 from libs.integrations import freqtrade as freqtrade_service
 from libs.integrations import trading_agents
 from libs.integrations.freqtrade import FreqtradeUnavailableError
+from libs.totp import consume_code
 from models.account import PlanEnum
+from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum, AuditLog, AuditStatusEnum
+from models.backtests import BacktestStatusEnum, BacktestTask
 from models.bot import Bot, BotRunModeEnum, BotStatusEnum, BotTradeModeEnum
 from models.engine import EngineKindEnum, get_engine_connection_config
-from models.exchange import ExchangeAccount, ExchangePermissionEnum
+from models.exchange import ExchangeAccount, ExchangePermissionEnum, ExchangeStatusEnum
+from models.risk import RiskEvent, RiskEventLevelEnum
 from models.settings import SystemConfig, SystemConfigGroupEnum
 from models.strategy import Strategy
 from models.user import User
@@ -76,7 +81,7 @@ _DEFAULT_RISK_CONFIG: dict[str, bool] = {
 
 
 def _format_pnl(pct: float | None) -> str:
-    if pct is None or pct == 0:
+    if pct is None:
         return "—"
     sign = "+" if pct > 0 else ""
     return f"{sign}{pct:g}%"
@@ -189,12 +194,15 @@ def _build_instance_env(
     交易所明文凭证仅 live 注入；api_server 凭证随实例生成，backend 持有加密副本。
     """
     is_live = bot.run_mode == BotRunModeEnum.LIVE
+    pairs = list(bot.pairs or [])
+    if bot.trade_mode == BotTradeModeEnum.FUTURES:
+        pairs = [pair if ":" in pair else f"{pair}:{bot.stake_currency}" for pair in pairs]
     env: dict[str, str] = {
         "FREQTRADE__BOT_NAME": bot.name or _instance_ref(bot),
         "FREQTRADE__DRY_RUN": "false" if is_live else "true",
         "FREQTRADE__TRADING_MODE": "futures" if bot.trade_mode == BotTradeModeEnum.FUTURES else "spot",
-        "FREQTRADE__EXCHANGE__NAME": account.provider.value,
-        "FREQTRADE__EXCHANGE__PAIR_WHITELIST": json.dumps(list(bot.pairs or [])),
+        "FREQTRADE__EXCHANGE__NAME": str(account.provider),
+        "FREQTRADE__EXCHANGE__PAIR_WHITELIST": json.dumps(pairs),
         "FREQTRADE__STAKE_CURRENCY": bot.stake_currency,
         "FREQTRADE__STAKE_AMOUNT": str(bot.stake_amount),
         "FREQTRADE__MAX_OPEN_TRADES": str(bot.max_open_trades),
@@ -289,7 +297,7 @@ class _AuthedBotViewModel(BaseViewModel):
         self.checker = checker
 
     async def _load_owned_bot(self, bot_id: int) -> Bot | None:
-        bot = await self.db.get(Bot, bot_id)
+        bot = await self.db.get(Bot, bot_id, with_for_update=self.request.method != "GET")
         if bot is None or bot.user_id != int(self.checker.user_id):
             return None
         return bot
@@ -385,8 +393,14 @@ class CreateBotViewModel(_AuthedBotViewModel):
         if not self.form.acknowledged:
             self.illegal_parameters("需确认风险声明后才能创建机器人")
             return
-        if not self.form.pairs:
-            self.illegal_parameters("至少选择一个交易对")
+        if self.form.runMode != BotRunModeEnum.DRY_RUN:
+            self.illegal_parameters("请先创建模拟盘，验证运行结果后再开启实盘")
+            return
+        pairs = list(dict.fromkeys(pair.strip().upper() for pair in self.form.pairs))
+        if self.form.stakeCurrency != "USDT" or not pairs or any(
+            not re.fullmatch(r"[A-Z0-9]{1,30}/USDT", pair) for pair in pairs
+        ):
+            self.illegal_parameters("请填写有效的 USDT 交易对，例如 BTC/USDT")
             return
 
         # 归属校验：交易所账户与策略必须属于当前用户（策略允许内置）。
@@ -406,9 +420,9 @@ class CreateBotViewModel(_AuthedBotViewModel):
             strategy_id=self.form.strategyId,
             name=name,
             trade_mode=self.form.tradeMode,
-            run_mode=BotRunModeEnum.DRY_RUN,
+            run_mode=self.form.runMode,
             status=BotStatusEnum.STOPPED,
-            pairs=self.form.pairs,
+            pairs=pairs,
             stake_currency=self.form.stakeCurrency,
             stake_amount=self.form.stakeAmount,
             max_open_trades=self.form.maxOpenTrades,
@@ -451,6 +465,9 @@ class UpdateBotViewModel(_AuthedBotViewModel):
             self.not_found("机器人不存在")
             return
 
+        if bot.status != BotStatusEnum.STOPPED:
+            self.illegal_parameters("请先停止机器人再修改运行参数")
+            return
         changes: dict[str, Any] = {}
         if self.form.stakeAmount is not None:
             bot.stake_amount = self.form.stakeAmount
@@ -566,9 +583,25 @@ class DeleteBotViewModel(_AuthedBotViewModel):
 class _BotLifecycleViewModel(_AuthedBotViewModel):
     """start / stop / restart 共享基类（经编排器操作实例容器）。"""
 
-    def __init__(self, request: Request, db: AsyncSession, checker: PermissionChecker, bot_id: int) -> None:
+    audit_enabled = True
+    audit_resource = "bot"
+
+    def __init__(
+        self, request: Request, db: AsyncSession, checker: PermissionChecker, bot_id: int,
+        form: BotActionForm | None = None,
+    ) -> None:
         super().__init__(request=request, db=db, checker=checker)
         self.bot_id = bot_id
+        self.form = form or BotActionForm()
+
+    async def _load_owned_bot(self, bot_id: int) -> Bot | None:
+        bot = await super()._load_owned_bot(bot_id)
+        if self._audit_context:
+            self._audit_context.actor_id = self.checker.user_id
+            self._audit_context.actor_type = ActorTypeEnum.USER
+            self._audit_context.category = AuditCategoryEnum.BOT
+            self.set_audit_resource_id(str(bot_id))
+        return bot
 
     def _respond(self, bot: Bot, runtime_status: str, message: str) -> None:
         self.operating_successfully(
@@ -581,32 +614,80 @@ class _BotLifecycleViewModel(_AuthedBotViewModel):
             )
         )
 
-    async def _check_live_gates(self, bot: Bot, account: ExchangeAccount) -> bool:
+    async def _check_live_gates(self, bot: Bot, account: ExchangeAccount, *, enabling: bool = False) -> bool:
         """live 启动硬门槛：实盘确认 / 套餐 / 2FA / API Key 权限。失败时已写响应。"""
-        if not bot.live_enabled:
+        if not self.form.confirmedLive:
+            self.illegal_parameters("请明确确认本次实盘操作")
+            return False
+        if not enabling and not bot.live_enabled:
             self.illegal_parameters("请先在 Bot 详情完成实盘开启确认")
             return False
         user = await self.db.get(User, int(self.checker.user_id))
-        if user is None or user.plan == PlanEnum.FREE:
+        if user is None or not user.is_active or user.plan not in {PlanEnum.PRO, PlanEnum.TEAM}:
             self.forbidden("免费套餐不支持实盘交易，请升级订阅")
             return False
-        two_factor = await _two_factor_state(self.db, int(self.checker.user_id))
-        if bool(two_factor.get("requireForLiveActions", True)) and not bool(two_factor.get("totpEnabled", False)):
-            self.operating_failed("实盘操作要求两步验证，请先在用户中心开启 2FA")
+        if account.status != ExchangeStatusEnum.CONNECTED or account.permission != ExchangePermissionEnum.READ_TRADE:
+            self.forbidden("实盘需要已连接且仅允许读取和交易的账户")
             return False
-        if account.permission == ExchangePermissionEnum.READ_TRADE_WITHDRAW or not account.withdraw_disabled:
-            self.forbidden("该 API Key 含提现权限，禁止用于实盘；请更换为仅交易权限的 Key")
+        if not account.withdraw_disabled:
+            self.forbidden("请先关闭交易所密钥的提现权限")
+            return False
+        if not await self._live_checks(bot):
+            return False
+        two_factor = await _two_factor_state(self.db, user.id)
+        if two_factor.get("requireForLiveActions", True):
+            secret = decrypt_text(two_factor.get("secretCipher"))
+            if not two_factor.get("totpEnabled") or not secret:
+                self.operating_failed("请先在账号安全中开启两步验证")
+                return False
+            if not await consume_code(user.id, secret, self.form.totpCode or ""):
+                self.illegal_parameters("请使用身份验证器中最新的验证码")
+                return False
+        return True
+
+    async def _live_checks(self, bot: Bot) -> bool:
+        verified = await self.db.scalar(select(AuditLog.id).where(
+            AuditLog.actor_id == str(bot.user_id), AuditLog.actor_type == ActorTypeEnum.USER,
+            AuditLog.resource == "bot", AuditLog.resource_id == str(bot.id),
+            AuditLog.status == AuditStatusEnum.SUCCESS, AuditLog.action == AuditActionEnum.START,
+            AuditLog.details["runMode"].as_string() == BotRunModeEnum.DRY_RUN,
+        ).limit(1))
+        if not bot.container_ref or not verified:
+            self.illegal_parameters("请先完成模拟盘运行并停止机器人")
+            return False
+        results = await self.db.scalars(select(BacktestTask.result_series).where(
+            BacktestTask.user_id == bot.user_id, BacktestTask.strategy_id == bot.strategy_id,
+            BacktestTask.status == BacktestStatusEnum.COMPLETED, BacktestTask.timeframe == bot.timeframe,
+            BacktestTask.symbol.in_(bot.pairs),
+        ))
+        strategy = await self.db.get(Strategy, bot.strategy_id)
+        if not strategy or not strategy.freqtrade_class or not any(
+            (row or {}).get("strategyClass") == strategy.freqtrade_class for row in results
+        ):
+            self.illegal_parameters("请先用当前策略、周期和交易对完成回测")
+            return False
+        if await self.db.scalar(select(RiskEvent.id).where(
+            RiskEvent.user_id == bot.user_id, RiskEvent.resolved.is_(False),
+            RiskEvent.level == RiskEventLevelEnum.DANGER,
+        ).limit(1)):
+            self.forbidden("请先处理风控中心的高风险告警")
             return False
         return True
 
-    async def _start(self, bot: Bot) -> None:
+    async def _start(self, bot: Bot, *, restart: bool = False) -> None:
+        if restart and (not bot.container_ref or bot.status != BotStatusEnum.RUNNING):
+            self.illegal_parameters("请直接启动已停止的机器人")
+            return
+        if not restart and bot.status != BotStatusEnum.STOPPED:
+            self.illegal_parameters("机器人已在运行，请刷新状态")
+            return
         orchestrator = await _load_orchestrator(self.db)
         strategy = await self.db.get(Strategy, bot.strategy_id)
-        if strategy is None or not strategy.freqtrade_class:
+        if strategy is None or strategy.user_id not in (None, bot.user_id) or not strategy.freqtrade_class:
             self.illegal_parameters("该策略暂无可执行实现，无法启动实例")
             return
         account = await self.db.get(ExchangeAccount, bot.exchange_account_id)
-        if account is None:
+        if account is None or account.user_id != bot.user_id:
             self.illegal_parameters("绑定的交易所账户不存在")
             return
 
@@ -632,53 +713,91 @@ class _BotLifecycleViewModel(_AuthedBotViewModel):
             api_username=api_username,
             api_password=api_password,
         )
+        cipher = encrypt_text(api_password)
+        ref = _instance_ref(bot)
         try:
+            if bot.container_ref and bot.container_ref != ref:
+                self.operating_failed("实例标识不一致，请联系管理员核对")
+                return
+            if restart and not await self._halt(orchestrator, ref):
+                self.operating_failed("未确认旧实例已停止，请检查实例状态")
+                return
             info = await freqtrade_service.create_instance(
-                orchestrator, ref=_instance_ref(bot), strategy=strategy.freqtrade_class, env=env
+                orchestrator, ref=ref, strategy=strategy.freqtrade_class, env=env
             )
-        except FreqtradeUnavailableError as exc:
-            self.operating_failed(str(exc))
+            if info.ref != ref or info.status != "running" or not info.persistent:
+                raise FreqtradeUnavailableError("实例未就绪或编排器需要升级")
+            bot.api_url = f"http://{ref}:8080"
+            bot.api_username = api_username
+            bot.api_password_cipher = cipher
+            creds = freqtrade_service.InstanceCredentials(bot.api_url, api_username, api_password)
+            await freqtrade_service.start_trading(
+                creds, dry_run=bot.run_mode == BotRunModeEnum.DRY_RUN, strategy=strategy.freqtrade_class
+            )
+        except FreqtradeUnavailableError:
+            await self._recover_start(bot, orchestrator, ref)
             return
 
-        bot.container_ref = info.ref
-        bot.api_url = f"http://{info.ref}:8080"
-        bot.api_username = api_username
-        bot.api_password_cipher = encrypt_text(api_password)
+        bot.container_ref = ref
         bot.status = BotStatusEnum.RUNNING
+        try:
+            await self.db.commit()
+        except Exception:
+            # 交易进程已启动但会话写入失败，尽力停机，禁止重复启动。
+            await self._halt(orchestrator, ref)
+            raise
+        self.set_audit_metadata("runMode", str(bot.run_mode))
+        self._respond(bot, info.status, f"实例已启动 · {bot.run_mode}")
+
+    @staticmethod
+    async def _halt(orchestrator: freqtrade_service.OrchestratorConfig, ref: str) -> bool:
+        instance = await freqtrade_service.get_instance(orchestrator, ref)
+        if instance and instance.ref != ref:
+            return False
+        if instance and instance.status not in {"exited", "created"}:
+            await freqtrade_service.stop_instance(orchestrator, ref)
+            instance = await freqtrade_service.get_instance(orchestrator, ref)
+        return instance is None or (instance.ref == ref and instance.status in {"exited", "created"})
+
+    async def _recover_start(
+        self, bot: Bot, orchestrator: freqtrade_service.OrchestratorConfig, ref: str
+    ) -> None:
+        if not orchestrator.ready:
+            self.operating_failed("请先配置交易引擎连接")
+            return
+        try:
+            stopped = await self._halt(orchestrator, ref)
+        except FreqtradeUnavailableError:
+            stopped = False
+        bot.container_ref = ref
+        bot.status = BotStatusEnum.STOPPED if stopped else BotStatusEnum.UNKNOWN
         await self.db.commit()
-        self._respond(bot, info.status, f"实例已启动 · {bot.run_mode.value}")
+        if stopped:
+            self.operating_failed("启动未完成，已确认实例停止。请检查引擎配置和策略。")
+        else:
+            self.operating_failed("暂时无法确认是否运行，请立即核对实例并尝试停止")
 
     async def _stop(self, bot: Bot) -> None:
         orchestrator = await _load_orchestrator(self.db)
-        if bot.container_ref:
-            try:
-                instance = await freqtrade_service.get_instance(orchestrator, bot.container_ref)
-                if instance is not None:
-                    await freqtrade_service.stop_instance(orchestrator, bot.container_ref)
-            except FreqtradeUnavailableError as exc:
-                self.operating_failed(str(exc))
-                return
+        ref = _instance_ref(bot)
+        try:
+            stopped = bot.container_ref in (None, ref) and await self._halt(orchestrator, ref)
+        except FreqtradeUnavailableError:
+            stopped = False
+        if not stopped:
+            bot.status = BotStatusEnum.UNKNOWN
+            await self.db.commit()
+            self.operating_failed("暂时无法确认停止结果，请立即核对实例和交易所状态")
+            return
         bot.status = BotStatusEnum.STOPPED
         await self.db.commit()
         self._respond(bot, "stopped", "实例已停止")
 
-    async def _restart(self, bot: Bot) -> None:
-        orchestrator = await _load_orchestrator(self.db)
-        if not bot.container_ref:
-            self.illegal_parameters("实例尚未创建，请直接启动")
-            return
-        try:
-            info = await freqtrade_service.restart_instance(orchestrator, bot.container_ref)
-        except FreqtradeUnavailableError as exc:
-            self.operating_failed(str(exc))
-            return
-        bot.status = BotStatusEnum.RUNNING
-        await self.db.commit()
-        self._respond(bot, info.status, "实例重启中")
-
 
 class StartBotViewModel(_BotLifecycleViewModel):
     """启动机器人（编排器拉起独立实例；live 需通过全部硬门槛）。"""
+
+    audit_action = AuditActionEnum.START
 
     async def before(self) -> None:
         await super().before()
@@ -693,6 +812,8 @@ class StartBotViewModel(_BotLifecycleViewModel):
 class StopBotViewModel(_BotLifecycleViewModel):
     """停止机器人（停实例容器，保留以便快速恢复）。"""
 
+    audit_action = AuditActionEnum.STOP
+
     async def before(self) -> None:
         await super().before()
         self.checker.require_auth()
@@ -706,22 +827,7 @@ class StopBotViewModel(_BotLifecycleViewModel):
 class RestartBotViewModel(_BotLifecycleViewModel):
     """重启机器人实例。"""
 
-    async def before(self) -> None:
-        await super().before()
-        self.checker.require_auth()
-        bot = await self._load_owned_bot(self.bot_id)
-        if bot is None:
-            self.not_found("机器人不存在")
-            return
-        await self._restart(bot)
-
-
-class EnableBotLiveViewModel(_AuthedBotViewModel):
-    """开启实盘（强确认语义）：要求显式确认，仅返回状态，不真正下单。"""
-
-    def __init__(self, request: Request, db: AsyncSession, checker: PermissionChecker, bot_id: int) -> None:
-        super().__init__(request=request, db=db, checker=checker)
-        self.bot_id = bot_id
+    audit_action = AuditActionEnum.RESTART
 
     async def before(self) -> None:
         await super().before()
@@ -730,11 +836,43 @@ class EnableBotLiveViewModel(_AuthedBotViewModel):
         if bot is None:
             self.not_found("机器人不存在")
             return
+        await self._start(bot, restart=True)
 
-        # 强确认语义：仅标记实盘授权；真实门槛（套餐 / 2FA / API Key 权限 / 凭证可用）
-        # 在启动实例时逐项校验，任一不满足拒绝启动。
-        bot.live_enabled = True
-        bot.run_mode = BotRunModeEnum.LIVE
+
+class EnableBotLiveViewModel(_BotLifecycleViewModel):
+    """切换停止状态下的运行模式。"""
+
+    audit_action = AuditActionEnum.UPDATE
+
+    async def before(self) -> None:
+        await super().before()
+        self.checker.require_auth()
+        bot = await self._load_owned_bot(self.bot_id)
+        if bot is None:
+            self.not_found("机器人不存在")
+            return
+
+        if bot.status != BotStatusEnum.STOPPED:
+            self.illegal_parameters("请先停止机器人再切换模式")
+            return
+        if bot.container_ref:
+            try:
+                info = await freqtrade_service.get_instance(await _load_orchestrator(self.db), bot.container_ref)
+            except FreqtradeUnavailableError:
+                self.operating_failed("无法确认停机，请稍后再试")
+                return
+            if info and (info.ref != _instance_ref(bot) or info.status not in {"exited", "created"}):
+                self.illegal_parameters("请先停止机器人再切换模式")
+                return
+        if self.form.enabled:
+            account = await self.db.get(ExchangeAccount, bot.exchange_account_id)
+            if account is None or account.user_id != bot.user_id:
+                self.illegal_parameters("绑定的交易所账户不存在")
+                return
+            if not await self._check_live_gates(bot, account, enabling=True):
+                return
+        bot.live_enabled = self.form.enabled
+        bot.run_mode = BotRunModeEnum.LIVE if self.form.enabled else BotRunModeEnum.DRY_RUN
         await self.db.commit()
         await self.db.refresh(bot)
         self.operating_successfully(
@@ -742,7 +880,7 @@ class EnableBotLiveViewModel(_AuthedBotViewModel):
                 id=bot.id,
                 liveEnabled=bot.live_enabled,
                 runMode=bot.run_mode,
-                message="实盘已授权 · 启动时将校验套餐、两步验证与 API Key 权限",
+                message="实盘已授权，机器人尚未启动" if bot.live_enabled else "已切换到模拟盘",
             )
         )
 

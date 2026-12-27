@@ -4,9 +4,15 @@ secret 由 ``generate_secret`` 生成、经 libs/crypto Fernet 加密存于 syst
 绑定时返回 otpauth URI 供 Authenticator 扫码，确认开启 / 关闭均需校验当前验证码。
 """
 
+import hashlib
+
 import pyotp
 
+from configs import get_settings
+from libs import redis_cache
+
 __all__ = (
+    "consume_code",
     "generate_secret",
     "provisioning_uri",
     "verify_code",
@@ -31,3 +37,11 @@ def verify_code(secret: str, code: str) -> bool:
     if not cleaned or not secret:
         return False
     return pyotp.TOTP(secret).verify(cleaned, valid_window=1)
+
+async def consume_code(user_id: int, secret: str, code: str) -> bool:
+    """同一动态码在有效窗口内只能批准一次操作。"""
+    if not verify_code(secret, code):
+        return False
+    fingerprint = hashlib.sha256(f"{user_id}:{secret}:{code.strip().replace(' ', '')}".encode()).hexdigest()
+    key = f"{get_settings().APP_ENV}:stratark:auth:totp:{fingerprint}"
+    return bool(await redis_cache.set(key, "1", nx=True, ex=90))

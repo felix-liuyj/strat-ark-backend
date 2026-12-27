@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -40,6 +42,7 @@ __all__ = (
     "remove_instance",
     "resolve_orchestrator_config",
     "restart_instance",
+    "start_trading",
     "stop_instance",
 )
 
@@ -96,6 +99,7 @@ class InstanceInfo:
     status: str
     health: str
     started_at: str | None = None
+    persistent: bool = False
 
 
 @dataclass(slots=True)
@@ -170,13 +174,14 @@ def _instance_from_payload(payload: dict) -> InstanceInfo:
         status=str(payload.get("status", "unknown")),
         health=str(payload.get("health", "none")),
         started_at=payload.get("startedAt"),
+        persistent=payload.get("persistent") is True,
     )
 
 
 async def create_instance(
     cfg: OrchestratorConfig, *, ref: str, strategy: str, env: dict[str, str]
 ) -> InstanceInfo:
-    """创建并启动 bot 实例容器（同名实例先销毁重建，携带最新配置与凭证）。"""
+    """创建并启动 bot 实例容器（仅替换已停止的同名实例，携带最新配置与凭证）。"""
     payload = await _orchestrator_request(
         cfg,
         "POST",
@@ -217,7 +222,13 @@ async def get_instance(cfg: OrchestratorConfig, ref: str) -> InstanceInfo | None
 
 
 async def _instance_get(creds: InstanceCredentials, path: str, params: dict | None = None) -> Any:
-    """带 JWT 的实例 REST GET：先 Basic 登录换 access_token，再请求目标端点。"""
+    return await _instance_request(creds, "GET", path, params)
+
+
+async def _instance_request(
+    creds: InstanceCredentials, method: str, path: str, params: dict | None = None
+) -> Any:
+    """带 JWT 的实例 REST 请求：先 Basic 登录换 access_token，再请求目标端点。"""
     base = creds.api_url.rstrip("/")
     try:
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
@@ -226,14 +237,41 @@ async def _instance_get(creds: InstanceCredentials, path: str, params: dict | No
             )
             login.raise_for_status()
             token = str(login.json().get("access_token", ""))
-            response = await client.get(
-                f"{base}{path}", params=params, headers={"Authorization": f"Bearer {token}"}
+            response = await client.request(
+                method, f"{base}{path}", params=params, headers={"Authorization": f"Bearer {token}"}
             )
             response.raise_for_status()
             return response.json()
     except Exception as exc:
-        logger.warning(f"freqtrade instance GET {path} 失败: {exc}")
+        logger.warning("实例请求 %s %s 失败 %s", method, path, type(exc).__name__)
         raise FreqtradeUnavailableError(_INSTANCE_CALL_FAILED) from exc
+
+
+async def _wait_for_state(creds: InstanceCredentials, dry_run: bool, strategy: str, state: str) -> None:
+    while True:
+        try:
+            config = await _instance_get(creds, "/api/v1/show_config")
+        except FreqtradeUnavailableError:
+            await asyncio.sleep(0.5)
+            continue
+        if not isinstance(config, dict) or config.get("dry_run") is not dry_run or config.get("strategy") != strategy:
+            raise FreqtradeUnavailableError("实例模式或策略与配置不一致，请核对后再启动")
+        if str(config.get("state", "")).lower() == state:
+            return
+        await asyncio.sleep(0.5)
+
+
+async def start_trading(creds: InstanceCredentials, *, dry_run: bool, strategy: str) -> None:
+    """容器默认停机。先核对实际模式和策略，只发一次启动请求，最终以运行态回读为准。"""
+    try:
+        async with asyncio.timeout(25):
+            await _wait_for_state(creds, dry_run, strategy, "stopped")
+            # 请求可能已执行，不重复发送。
+            with suppress(FreqtradeUnavailableError):
+                await _instance_request(creds, "POST", "/api/v1/start")
+            await _wait_for_state(creds, dry_run, strategy, "running")
+    except TimeoutError as exc:
+        raise FreqtradeUnavailableError("暂时无法确认启动结果，请核对实例状态") from exc
 
 
 def _parse_dt(value: Any) -> datetime:

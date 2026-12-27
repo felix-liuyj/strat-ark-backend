@@ -77,7 +77,7 @@ class SessionLifecycleTests(unittest.IsolatedAsyncioTestCase):
             with (
                 patch("view_models.auth.redis_cache.getdel", AsyncMock(side_effect=[store.await_args.args[1], None])),
                 patch("view_models.auth.decrypt_text", return_value="test"),
-                patch("view_models.auth.verify_code", return_value=True),
+                patch("view_models.auth.consume_code", return_value=True),
             ):
                 issue.assert_not_awaited()
                 await LoginVerificationViewModel(self.request, self.db, form).before()

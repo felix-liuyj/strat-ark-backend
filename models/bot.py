@@ -24,6 +24,7 @@ __all__ = (
 class BotStatusEnum(StrEnum):
     """机器人运行状态（前端 Running / Stopped）。"""
 
+    UNKNOWN = "unknown"
     RUNNING = "running"
     STOPPED = "stopped"
 
