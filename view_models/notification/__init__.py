@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from forms.notification import (
     NotificationChannelCreateForm,
+    NotificationChannelTestForm,
     NotificationChannelUpdateForm,
     NotificationCreateForm,
     NotificationSubscriptionUpdateForm,
@@ -28,9 +29,11 @@ from models.notification import (
     NotificationChannel,
     NotificationSubscription,
 )
+from models.user import User
 from responses.notification import (
     NotificationChannelResponseData,
     NotificationListResponseData,
+    NotificationReadCount,
     NotificationResponseData,
     NotificationSubscriptionResponseData,
     NotificationTestResponseData,
@@ -86,6 +89,7 @@ def _build_notification(item: Notification) -> NotificationResponseData:
 
 def _build_channel(channel: NotificationChannel) -> NotificationChannelResponseData:
     return NotificationChannelResponseData(
+        version=channel.updated_at.isoformat(),
         id=channel.id,
         channelKind=channel.channel_kind,
         displayName=channel.display_name,
@@ -207,7 +211,7 @@ class MarkNotificationReadViewModel(BaseViewModel):
             self.not_found("通知不存在或无权访问")
             return
         if item.is_read:
-            self.nothing_changed()
+            self.operating_successfully(_build_notification(item))
             return
         item.is_read = True
         await self.db.commit()
@@ -232,10 +236,7 @@ class MarkAllNotificationsReadViewModel(BaseViewModel):
             .values(is_read=True)
         )
         await self.db.commit()
-        if not result.rowcount:
-            self.nothing_changed()
-            return
-        self.operating_successfully({"updated": result.rowcount})
+        self.operating_successfully(NotificationReadCount(updated=result.rowcount))
 
 
 class ListNotificationChannelsViewModel(BaseViewModel):
@@ -278,6 +279,7 @@ class CreateNotificationChannelViewModel(BaseViewModel):
         self.checker.require_auth()
         user_id = int(self.checker.user_id)
 
+        await self.db.scalar(select(User.id).where(User.id == user_id).with_for_update())
         existing = await self.db.scalar(
             select(NotificationChannel).where(
                 NotificationChannel.user_id == user_id,
@@ -288,6 +290,9 @@ class CreateNotificationChannelViewModel(BaseViewModel):
             self.illegal_parameters("该渠道类型已配置，请直接编辑")
             return
 
+        if self.form.isEnabled and (error := notifier.validate_config(self.form.channelKind, self.form.config)):
+            self.illegal_parameters(error)
+            return
         stored_config = merge_sensitive_config({}, self.form.config, NOTIFICATION_SENSITIVE_CONFIG_KEYS)
         channel = NotificationChannel(
             user_id=user_id,
@@ -323,11 +328,14 @@ class UpdateNotificationChannelViewModel(BaseViewModel):
     async def before(self) -> None:
         await super().before()
         self.checker.require_auth()
-        channel = await self.db.get(NotificationChannel, self.channel_id)
+        channel = await self.db.get(NotificationChannel, self.channel_id, with_for_update=True)
         if channel is None or channel.user_id != int(self.checker.user_id):
             self.not_found("渠道配置不存在或无权访问")
             return
 
+        if self.form.version and channel.updated_at.isoformat() != self.form.version:
+            self.operating_failed("渠道已修改，请刷新后重新编辑")
+            return
         if self.form.displayName is not None:
             channel.display_name = self.form.displayName.strip()
         if self.form.isEnabled is not None:
@@ -337,6 +345,9 @@ class UpdateNotificationChannelViewModel(BaseViewModel):
                 channel.config or {}, self.form.config, NOTIFICATION_SENSITIVE_CONFIG_KEYS
             )
         plain_config = decrypt_sensitive_config(channel.config or {}, NOTIFICATION_SENSITIVE_CONFIG_KEYS)
+        if channel.is_enabled and (error := notifier.validate_config(channel.channel_kind, plain_config)):
+            self.illegal_parameters(error)
+            return
         if self.form.subtitle is not None:
             channel.subtitle = _safe_subtitle(channel.channel_kind, self.form.subtitle, plain_config)
         elif self.form.config is not None and channel.channel_kind in _PRIVATE_SUBTITLE_KINDS:
@@ -382,11 +393,13 @@ class SendChannelTestViewModel(BaseViewModel):
         request: Request,
         db: AsyncSession,
         channel_id: int,
+        form: NotificationChannelTestForm,
         checker: PermissionChecker,
     ) -> None:
         super().__init__(request=request)
         self.db = db
         self.channel_id = channel_id
+        self.form = form
         self.checker = checker
 
     async def before(self) -> None:
@@ -398,7 +411,18 @@ class SendChannelTestViewModel(BaseViewModel):
             return
 
         config = decrypt_sensitive_config(channel.config or {}, NOTIFICATION_SENSITIVE_CONFIG_KEYS)
-        result = notifier.send_test(str(channel.channel_kind), config)
+        if channel.updated_at.isoformat() != self.form.version:
+            self.operating_failed("渠道已修改，请刷新后再测试")
+            return
+        if channel.channel_kind == ChannelKindEnum.WEB:
+            self.db.add(Notification(user_id=channel.user_id, title="站内通知测试", description="通知渠道可用"))
+            await self.db.commit()
+            result = notifier.ChannelSendResult.accepted("web", "测试消息已写入通知列表")
+        else:
+            user = await self.db.get(User, channel.user_id)
+            result = await notifier.send_test(
+                str(channel.channel_kind), config, user.email if user and user.is_verified else None
+            )
         self.operating_successfully(
             NotificationTestResponseData(
                 ok=result.ok,
@@ -450,6 +474,11 @@ class UpdateNotificationSubscriptionsViewModel(BaseViewModel):
         self.checker.require_auth()
         user_id = int(self.checker.user_id)
 
+        keys = {(cell.eventKey, cell.channelKind) for cell in self.form.items}
+        if len(keys) != len(self.form.items) or any(event not in notifier.EVENT_DEFAULTS for event, _ in keys):
+            self.illegal_parameters("请检查订阅事件是否重复或已变更")
+            return
+        await self.db.scalar(select(User.id).where(User.id == user_id).with_for_update())
         existing = (
             await self.db.scalars(
                 select(NotificationSubscription).where(NotificationSubscription.user_id == user_id)

@@ -37,12 +37,14 @@ class EmailController(SMTP):
         try:
             await self.connect()
             await self.login(get_settings().SMTP_USERNAME, get_settings().SMTP_PASSWORD)
-            await self.sendmail(self.from_email, self.to_email, self.message.as_string())
+            refused, _ = await self.sendmail(self.from_email, self.to_email, self.message.as_string())
             await self.quit()
-            return True
-        except SMTPException:
-            _logger.exception("SMTP send failed")
+            return not refused
+        except SMTPException as exc:
+            _logger.warning("SMTP send failed: %s", type(exc).__name__)
             return False
+        finally:
+            self.close()
 
     def _generate_email_message(self) -> MIMEMultipart:
         message = MIMEMultipart("alternative")

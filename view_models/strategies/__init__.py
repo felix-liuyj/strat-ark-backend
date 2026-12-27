@@ -16,6 +16,7 @@ from forms.backtests import BacktestCreateForm
 from forms.strategy import StrategyCreateForm, StrategyImportForm, StrategyUpdateForm
 from libs.auth.permissions import PermissionChecker
 from libs.integrations.strategy_templates import PARAMS, TEMPLATES, template_source
+from libs.notification_events import notify
 from models.backtests import BacktestStatusEnum, BacktestTask
 from models.strategy import (
     Strategy,
@@ -475,6 +476,7 @@ class SubmitStrategyBacktestViewModel(_AuthedStrategyViewModel):
                 endDate=(today - timedelta(days=1)).isoformat(),
             ),
         )
+        notify(self.request, task.user_id, "backtest_done", "backtest", task.id, f"{task.symbol} 回测已完成")
         self.operating_successfully(
             StrategyBacktestSubmitResponseData(
                 taskId=str(task.id),

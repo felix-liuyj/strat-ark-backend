@@ -13,6 +13,7 @@ from libs.auth.permissions import PermissionChecker
 from libs.handler.exceptions import AppServiceException
 from libs.integrations import backtest_engine, trading_agents
 from libs.integrations.freqtrade import resolve_orchestrator_config
+from libs.notification_events import notify
 from models.backtests import BacktestStatusEnum, BacktestTask
 from models.engine import EngineKindEnum, get_engine_connection_config
 from models.strategy import Strategy
@@ -280,6 +281,7 @@ class CreateBacktestViewModel(BaseViewModel):
         self.checker.require_auth()
 
         task = await execute_backtest(self.db, int(self.checker.user_id), self.form)
+        notify(self.request, task.user_id, "backtest_done", "backtest", task.id, f"{task.symbol} 回测已完成")
         self.operating_successfully(_build_detail(task))
 
 

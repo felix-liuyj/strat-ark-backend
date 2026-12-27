@@ -26,6 +26,7 @@ from libs.auth.permissions import PermissionChecker
 from libs.crypto import decrypt_text, encrypt_text
 from libs.integrations import freqtrade as freqtrade_service
 from libs.integrations.freqtrade import FreqtradeUnavailableError
+from libs.notification_events import notify
 from libs.totp import consume_code
 from models.account import PlanEnum
 from models.ai import AgentReport, AgentReportTypeEnum
@@ -752,6 +753,7 @@ class _BotLifecycleViewModel(_AuthedBotViewModel):
             await self._halt(orchestrator, ref)
             raise
         self.set_audit_metadata("runMode", str(bot.run_mode))
+        notify(self.request, bot.user_id, "bot_lifecycle", "bot", bot.id, f"{bot.name} 已启动")
         self._respond(bot, info.status, f"实例已启动 · {bot.run_mode}")
 
     @staticmethod
@@ -796,6 +798,7 @@ class _BotLifecycleViewModel(_AuthedBotViewModel):
             return
         bot.status = BotStatusEnum.STOPPED
         await self.db.commit()
+        notify(self.request, bot.user_id, "bot_lifecycle", "bot", bot.id, f"{bot.name} 已停止")
         self._respond(bot, "stopped", "实例已停止")
 
 

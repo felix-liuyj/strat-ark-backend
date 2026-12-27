@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from forms.ai import BacktestReviewForm, MarketAnalysisForm, SignalReviewForm
 from libs.auth.permissions import PermissionChecker
 from libs.integrations import trading_agents
+from libs.notification_events import notify
 from models.ai import AgentReport, AgentReportTypeEnum
 from models.backtests import BacktestStatusEnum, BacktestTask
 from models.engine import EngineKindEnum, get_engine_connection_config
@@ -144,6 +145,7 @@ class AnalyzeMarketViewModel(BaseViewModel):
         self.db.add(report)
         await self.db.commit()
         await self.db.refresh(report)
+        notify(self.request, report.user_id, "backtest_done", "report", report.id, f"{report.symbol} 市场分析已完成")
 
         self.operating_successfully(_build_report(report))
 

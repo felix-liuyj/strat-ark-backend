@@ -11,6 +11,7 @@ from models.notification import ChannelKindEnum, NotificationTypeEnum
 __all__ = (
     "NotificationChannelResponseData",
     "NotificationListResponseData",
+    "NotificationReadCount",
     "NotificationResponseData",
     "NotificationSubscriptionResponseData",
     "NotificationTestResponseData",
@@ -35,7 +36,12 @@ class NotificationListResponseData(ApiResponseModel):
     items: list[NotificationResponseData] = Field(..., description="通知列表")
 
 
+class NotificationReadCount(ApiResponseModel):
+    updated: int = Field(..., ge=0, description="本次实际标记的条数")
+
+
 class NotificationChannelResponseData(ApiResponseModel):
+    version: str = Field(..., description="保存版本")
     id: int = Field(..., description="渠道配置 ID")
     channelKind: ChannelKindEnum = Field(..., description="渠道类型")
     displayName: str = Field(..., description="渠道显示名")

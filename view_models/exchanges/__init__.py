@@ -20,6 +20,7 @@ from libs.auth.permissions import PermissionChecker
 from libs.crypto import decrypt_text, encrypt_text
 from libs.integrations import exchange as exchange_service
 from libs.integrations.exchange import ExchangeCredentialsError, ExchangeRequestError
+from libs.notification_events import notify
 from models.bot import Bot
 from models.exchange import (
     ExchangeAccount,
@@ -335,6 +336,8 @@ class TestExchangeConnectionViewModel(_AuthedExchangeViewModel):
         result = exchange_service.test_connection(str(account.provider), *credentials)
         account.status = ExchangeStatusEnum.CONNECTED if result.ok else ExchangeStatusEnum.ERROR
         await self.db.commit()
+        if not result.ok:
+            notify(self.request, account.user_id, "api_key", "exchange", account.id, "请检查交易账户连接和密钥权限")
         self.operating_successfully(_build_connection_response(result))
 
 

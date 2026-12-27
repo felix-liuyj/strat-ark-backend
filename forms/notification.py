@@ -9,6 +9,7 @@ from models.notification import ChannelKindEnum, NotificationTypeEnum
 
 __all__ = (
     "NotificationChannelCreateForm",
+    "NotificationChannelTestForm",
     "NotificationChannelUpdateForm",
     "NotificationCreateForm",
     "NotificationSubscriptionUpdateForm",
@@ -20,27 +21,32 @@ class NotificationCreateForm(ApiFormModel):
     """创建一条站内通知（系统 / 管理触发，便于联调与回放）。"""
 
     notifType: NotificationTypeEnum = Body(..., embed=True, description="通知类型")
-    title: str = Body(..., embed=True, description="标题")
-    description: str = Body("", embed=True, description="描述")
-    resource: str | None = Body(None, embed=True, description="关联资源名")
-    resourceId: str | None = Body(None, embed=True, description="关联资源 ID")
+    title: str = Body(..., max_length=255, embed=True, description="标题")
+    description: str = Body("", max_length=1024, embed=True, description="描述")
+    resource: str | None = Body(None, max_length=120, embed=True, description="关联资源名")
+    resourceId: str | None = Body(None, max_length=120, embed=True, description="关联资源 ID")
 
 
 class NotificationChannelCreateForm(ApiFormModel):
     """新增渠道配置。``config`` 按渠道类型存不同字段。"""
 
     channelKind: ChannelKindEnum = Body(..., embed=True, description="渠道类型")
-    displayName: str = Body("", embed=True, description="渠道显示名")
-    subtitle: str = Body("", embed=True, description="渠道副标题 / 绑定标识")
+    displayName: str = Body("", max_length=120, embed=True, description="渠道显示名")
+    subtitle: str = Body("", max_length=255, embed=True, description="渠道副标题 / 绑定标识")
     isEnabled: bool = Body(False, embed=True, description="是否启用")
     config: dict[str, Any] = Body(default_factory=dict, embed=True, description="渠道专属配置")
+
+
+class NotificationChannelTestForm(ApiFormModel):
+    version: str = Body(..., embed=True, description="当前已保存的配置版本")
 
 
 class NotificationChannelUpdateForm(ApiFormModel):
     """更新渠道配置（按渠道类型字段不同，统一走 config）。"""
 
-    displayName: str | None = Body(None, embed=True, description="渠道显示名")
-    subtitle: str | None = Body(None, embed=True, description="渠道副标题 / 绑定标识")
+    version: str | None = Body(None, embed=True, description="编辑时的配置版本")
+    displayName: str | None = Body(None, max_length=120, embed=True, description="渠道显示名")
+    subtitle: str | None = Body(None, max_length=255, embed=True, description="渠道副标题 / 绑定标识")
     isEnabled: bool | None = Body(None, embed=True, description="是否启用")
     config: dict[str, Any] | None = Body(None, embed=True, description="渠道专属配置")
 

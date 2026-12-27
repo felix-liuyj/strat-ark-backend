@@ -18,6 +18,7 @@ from forms.risk import (
 )
 from libs.auth.permissions import PermissionChecker
 from libs.crypto import decrypt_text
+from libs.notification_events import notify
 from libs.totp import consume_code
 from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum
 from models.bot import Bot, BotRunModeEnum
@@ -568,6 +569,8 @@ class CreateRiskEventViewModel(BaseViewModel):
         self.db.add(event)
         await self.db.commit()
         await self.db.refresh(event)
+        if event.rule_type == RiskRuleTypeEnum.DAILY_LOSS_LIMIT:
+            notify(self.request, event.user_id, "daily_loss", "risk", event.id, event.title)
         self.operating_successfully(_event_to_response(event))
 
 

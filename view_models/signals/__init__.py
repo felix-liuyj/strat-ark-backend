@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from forms.signals import SignalCreateForm, SignalExecutionForm
 from libs.auth.permissions import PermissionChecker
+from libs.notification_events import notify
 from models.ai import AgentReport, AgentReportTypeEnum
 from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum
 from models.signals import (
@@ -173,7 +174,7 @@ class CreateSignalViewModel(BaseViewModel):
         self.db.add(signal)
         await self.db.commit()
         await self.db.refresh(signal)
-
+        notify(self.request, signal.user_id, "new_signal", "signal", signal.id, signal.symbol)
         self.operating_successfully(_build_signal(signal))
 
 

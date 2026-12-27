@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from forms.notification import (
     NotificationChannelCreateForm,
+    NotificationChannelTestForm,
     NotificationChannelUpdateForm,
     NotificationCreateForm,
     NotificationSubscriptionUpdateForm,
@@ -15,6 +16,7 @@ from libs.response import BaseResponseModel, create_response
 from responses.notification import (
     NotificationChannelResponseData,
     NotificationListResponseData,
+    NotificationReadCount,
     NotificationResponseData,
     NotificationSubscriptionResponseData,
     NotificationTestResponseData,
@@ -100,7 +102,7 @@ async def mark_notification_read(
 
 @router.post(
     "/notifications/read-all",
-    response_model=BaseResponseModel[dict],
+    response_model=BaseResponseModel[NotificationReadCount],
     summary="全部标记已读",
     description="将当前用户的全部未读通知标记为已读。",
     tags=_TAGS,
@@ -190,12 +192,13 @@ async def delete_notification_channel(
 )
 async def send_channel_test(
     request: Request,
+    form: NotificationChannelTestForm,
     channel_id: int,
     checker: PermissionChecker = Depends(get_permission_checker),
     db: AsyncSession = Depends(get_db),
 ) -> BaseResponseModel:
     return await create_response(
-        SendChannelTestViewModel, request, db, checker=checker, channel_id=channel_id
+        SendChannelTestViewModel, request, db, checker=checker, channel_id=channel_id, form=form
     )
 
 

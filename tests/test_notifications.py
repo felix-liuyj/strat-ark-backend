@@ -1,0 +1,124 @@
+"""通知订阅隔离、回读、渠道版本和真实响应语义。"""
+
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import httpx
+from fastapi import Request
+from sqlalchemy import create_engine, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Session
+
+from forms.notification import NotificationChannelTestForm
+from libs.auth.permissions import PermissionChecker
+from libs.ctrl.db.sqlalchemy import Base
+from libs.integrations import notifier
+from libs.notification_events import _publish
+from models.notification import Notification, NotificationChannel, NotificationSubscription
+from models.user import User
+from view_models.notification import (
+    MarkAllNotificationsReadViewModel,
+    MarkNotificationReadViewModel,
+    SendChannelTestViewModel,
+)
+
+
+class NotificationTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        engine = create_engine("sqlite://", execution_options={"schema_translate_map": {Base.metadata.schema: None}})
+        self.addCleanup(engine.dispose)
+        Base.metadata.create_all(engine)
+        session = self.session = Session(engine, expire_on_commit=False)
+        self.addCleanup(session.close)
+        self.db = MagicMock(spec=AsyncSession)
+        self.db.add = session.add
+        for name in ("scalar", "scalars", "get", "refresh", "commit", "execute"):
+            setattr(self.db, name, AsyncMock(side_effect=getattr(session, name)))
+        self.request = MagicMock(spec=Request)
+        self.checker = MagicMock(spec=PermissionChecker)
+        self.checker.user_id = 1
+        session.add(User(id=1, email="one@example.invalid", hashed_password=""))
+        session.commit()
+        self.send = self.enterContext(patch.object(httpx.Client, "send"))
+        self.enterContext(patch.object(notifier.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 443))]))
+
+    async def test_repeat_reads_and_updated_count(self) -> None:
+        rows = [Notification(user_id=i) for i in [1, 1, 2]]
+        self.session.add_all(rows)
+        self.session.commit()
+        one = MarkNotificationReadViewModel(self.request, self.db, rows[0].id, self.checker)
+        await one.before()
+        await one.before()
+        self.assertTrue(one.data.isRead)
+        bulk = MarkAllNotificationsReadViewModel(self.request, self.db, self.checker)
+        await bulk.before()
+        self.assertEqual(bulk.data.updated, 1)
+        self.assertFalse(rows[-1].is_read)
+        await bulk.before()
+        self.assertEqual(bulk.data.updated, 0)
+
+    async def test_old_destination_version_never_sends(self) -> None:
+        channel = NotificationChannel(user_id=1, channel_kind="web")
+        self.session.add(channel)
+        self.session.commit()
+        form = NotificationChannelTestForm(version="stale")
+        vm = SendChannelTestViewModel(self.request, self.db, channel.id, form, self.checker)
+        await vm.before()
+        self.assertIsNone(vm.data)
+        form.version = channel.updated_at.isoformat()
+        await vm.before()
+        self.assertTrue(vm.data.ok)
+        self.assertIsNotNone(self.session.scalar(select(Notification)))
+        self.send.assert_not_called()
+
+    async def test_channel_errors_and_content_type(self) -> None:
+        self.send.return_value = httpx.Response(200, json={"code": 2001})
+        result = await notifier.send_test("lark", {"webhookUrl": "https://example.invalid/test"})
+        self.assertFalse(result.ok)
+        self.send.return_value = httpx.Response(204)
+        result = await notifier.send_test(
+            "webhook",
+            {
+                "url": "https://example.invalid/test",
+                "method": "PUT",
+                "contentType": "application/x-www-form-urlencoded",
+            },
+        )
+        self.assertTrue(result.ok)
+        request = self.send.call_args.args[0]
+        self.assertEqual(request.method, "PUT")
+        self.assertEqual(request.headers["Host"], "example.invalid")
+        self.assertEqual(request.extensions["sni_hostname"], "example.invalid")
+        self.assertIn(b"source=strat-ark", request.content)
+        with patch.object(notifier.socket, "getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]):
+            result = await notifier.send_test("webhook", {"url": "https://example.invalid/test"})
+        self.assertFalse(result.ok)
+        self.assertEqual(self.send.call_count, 2)
+
+    async def test_verified_email_only(self) -> None:
+        addr = "one@example.invalid"
+        with patch.object(notifier, "get_settings"), patch.object(notifier, "EmailController") as smtp:
+            smtp.return_value.send_email_with_ssl = AsyncMock(return_value=True)
+            self.assertFalse((await notifier.send_test("email", {"inbox": addr})).ok)
+            smtp.assert_not_called()
+            self.assertTrue((await notifier.send_test("email", {"inbox": addr}, addr)).ok)
+            smtp.return_value.send_email_with_ssl.assert_awaited_once()
+
+    async def test_opt_out_and_partial_failure(self) -> None:
+        self.session.add_all(
+            [
+                NotificationChannel(user_id=1, channel_kind="telegram", is_enabled=True),
+                NotificationChannel(user_id=2, channel_kind="telegram", is_enabled=True),
+                NotificationSubscription(user_id=1, channel_kind="web", event_key="api_key", is_enabled=False),
+            ]
+        )
+        self.session.commit()
+        with patch("libs.notification_events._send", return_value=False) as dispatch:
+            await _publish(self.db, 1, "api_key", "exchange", 8, "检查连接")
+            self.assertIsNone(self.session.scalar(select(Notification)))
+            await _publish(self.db, 1, "new_signal", "signal", 9, "新信号")
+            dispatch.assert_awaited_once()
+        records = self.session.scalars(select(Notification)).all()
+        self.assertEqual([n.user_id for n in records], [1, 1])
+        self.assertEqual(records[0].resource_id, "9")
+        self.assertIn("未确认", records[1].title)

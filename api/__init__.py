@@ -1,6 +1,6 @@
 """API router registry：聚合各业务域路由。"""
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 
 from api.ai import router as ai_router
 from api.audit import router as audit_router
@@ -21,6 +21,7 @@ from api.strategies import router as strategies_router
 from api.subscription import router as subscription_router
 from api.trades import router as trades_router
 from api.user_center import router as user_center_router
+from libs.notification_events import bind_delivery
 
 __all__ = ("api_router",)
 
@@ -29,13 +30,13 @@ api_router.include_router(common_router)
 api_router.include_router(auth_router)
 api_router.include_router(dashboard_router)
 api_router.include_router(navigation_router)
-api_router.include_router(exchanges_router)
-api_router.include_router(bots_router)
-api_router.include_router(strategies_router)
-api_router.include_router(backtests_router)
-api_router.include_router(signals_router)
-api_router.include_router(ai_router)
-api_router.include_router(risk_router)
+api_router.include_router(exchanges_router, dependencies=[Depends(bind_delivery)])
+api_router.include_router(bots_router, dependencies=[Depends(bind_delivery)])
+api_router.include_router(strategies_router, dependencies=[Depends(bind_delivery)])
+api_router.include_router(backtests_router, dependencies=[Depends(bind_delivery)])
+api_router.include_router(signals_router, dependencies=[Depends(bind_delivery)])
+api_router.include_router(ai_router, dependencies=[Depends(bind_delivery)])
+api_router.include_router(risk_router, dependencies=[Depends(bind_delivery)])
 api_router.include_router(trades_router)
 api_router.include_router(market_router)
 api_router.include_router(notification_router)
