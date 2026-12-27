@@ -8,6 +8,8 @@ __all__ = ("PresignPutResponseData",)
 
 
 class PresignPutResponseData(ApiResponseModel):
+    expiresIn: int = Field(..., description="上传地址有效秒数")
+    forbidOverwrite: bool = Field(..., description="PUT 是否需要禁止覆盖")
     objectKey: str = Field(..., description="OSS 对象路径")
     uploadUrl: str = Field(..., description="预签名上传地址")
     publicUrl: str = Field(..., description="上传完成后的文件访问地址")

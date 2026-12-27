@@ -38,7 +38,7 @@ class SendVerificationCodeForm(ApiFormModel):
 class RegisterForm(ApiFormModel):
     email: str = Body(..., embed=True, description="邮箱地址")
     password: str = Body(..., embed=True, description="密码")
-    displayName: str = Body(..., embed=True, description="显示名称")
+    displayName: str = Body(..., max_length=100, embed=True, description="显示名称")
     otp: str = Body(..., embed=True, description="邮箱验证码")
 
 
@@ -79,5 +79,5 @@ class RefreshTokenForm(ApiFormModel):
 
 
 class UpdateProfileForm(ApiFormModel):
-    displayName: str = Body(..., embed=True, description="显示名称")
-    avatarUrl: str | None = Body(None, embed=True, description="头像 OSS URL")
+    displayName: str = Body(..., max_length=100, embed=True, description="显示名称")
+    avatarUrl: str | None = Body(None, max_length=1024, embed=True, description="头像 OSS URL")

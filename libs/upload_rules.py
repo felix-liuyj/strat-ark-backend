@@ -115,6 +115,8 @@ def build_upload_object_key(directory: str, extension: str) -> str:
 
 
 def _assert_clean_object_key(object_key: str) -> list[str]:
+    if any(mark in object_key for mark in ("\\", "%", "?", "#", ";", "//")):
+        raise ValueError("请选择本次上传的文件")
     key = object_key.strip().lstrip("/")
     parts = key.split("/")
     if len(parts) != 2 or any(part in {"", ".", ".."} for part in parts):
@@ -132,6 +134,9 @@ def validate_object_key_directory(object_key: str) -> str:
 
 def validate_oss_url(url: str, expected_host: str) -> str:
     parsed = urlparse(url.strip())
-    if parsed.scheme != "https" or parsed.netloc != expected_host:
+    if url != f"https://{expected_host}{parsed.path}" or parsed.scheme != "https" or parsed.netloc != expected_host:
         raise ValueError("OSS URL 不属于当前 Bucket")
-    return validate_object_key_directory(parsed.path)
+    key = validate_object_key_directory(parsed.path)
+    if parsed.path != f"/{key}":
+        raise ValueError("请选择本次上传的文件")
+    return key

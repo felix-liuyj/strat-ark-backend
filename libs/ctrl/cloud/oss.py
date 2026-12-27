@@ -11,9 +11,10 @@ import json
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
+from typing import Self
 from urllib.parse import quote, urlparse
 
-from oss2 import Auth, Bucket
+from oss2 import AuthV4, Bucket
 from pydantic import HttpUrl
 from starlette.concurrency import run_in_threadpool
 
@@ -54,11 +55,11 @@ class AliCloudOssBucketController(Bucket):
         self.bucket_name: str = (settings.ALI_OSS_BUCKET_NAME or "").strip()
         self._initialized = False
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> Self:
         await self.login()
         return self
 
-    async def __aexit__(self, exc_type, exc_val, exc_tb):
+    async def __aexit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
         pass
 
     @staticmethod
@@ -125,7 +126,7 @@ class AliCloudOssBucketController(Bucket):
         self._ensure_credentials()
         Bucket.__init__(
             self,
-            auth=Auth(access_key_id=self._access_key, access_key_secret=self._access_secret),
+            auth=AuthV4(access_key_id=self._access_key, access_key_secret=self._access_secret),
             bucket_name=self.bucket_name,
             endpoint=self.bucket_endpoint,
             region=self._region_id,
@@ -159,7 +160,8 @@ class AliCloudOssBucketController(Bucket):
         filename: str,
         content_type: str = "",
         directory: str = "common",
-        expire: int = 300,
+        expire: int = 600,
+        size: int | None = None,
     ) -> tuple[str, str, str, str]:
         """生成 PUT 预签名上传 URL
 
@@ -174,23 +176,13 @@ class AliCloudOssBucketController(Bucket):
         oss_path = build_upload_object_key(upload.directory, upload.extension)
         resolved_content_type = upload.content_type
 
-        expires_ts = int(datetime.now().timestamp()) + expire
-        string_to_sign = f"PUT\n\n{resolved_content_type}\n{expires_ts}\n/{self.bucket_name}/{oss_path}"
-        signature = base64.b64encode(
-            hmac_module.new(
-                self._access_secret.encode(),
-                string_to_sign.encode(),
-                hashlib.sha1,
-            ).digest()
-        ).decode()
-
-        encoded_path = quote(oss_path, safe="/")
-        params = (
-            f"OSSAccessKeyId={quote(self._access_key, safe='')}"
-            f"&Expires={expires_ts}"
-            f"&Signature={quote(signature, safe='')}"
+        headers = {"Content-Type": resolved_content_type, "x-oss-object-acl": "public-read"}
+        if size is not None:
+            headers |= {"Content-Length": str(size), "x-oss-forbid-overwrite": "true"}
+        upload_url = self.sign_url(
+            "PUT", oss_path, expire, headers=headers, slash_safe=True,
+            additional_headers={"content-length"} if size is not None else None,
         )
-        upload_url = f"https://{self.bucket_name}.oss-{self._region_id}.aliyuncs.com/{encoded_path}?{params}"
         return upload_url, self.public_url(oss_path), oss_path, resolved_content_type
 
     @staticmethod
