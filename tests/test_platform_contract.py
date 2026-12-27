@@ -5,7 +5,10 @@ running PostgreSQL or Redis service. They prove that the application imports,
 the planned module routes are registered, and auth role tokens are parseable.
 """
 
+import ast
 import asyncio
+import inspect
+import textwrap
 import unittest
 import warnings
 
@@ -138,6 +141,23 @@ async def _load_checker(user_type: UserTypeEnum) -> PermissionChecker:
 
 
 class PlatformContractTest(unittest.TestCase):
+    def test_route_arguments_match_view_models(self) -> None:
+        checked = 0
+        for route in _api_routes():
+            endpoint = inspect.unwrap(route.endpoint)
+            tree = ast.parse(textwrap.dedent(inspect.getsource(endpoint)))
+            for call in ast.walk(tree):
+                if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+                    continue
+                if call.func.id != "create_response":
+                    continue
+                with self.subTest(path=route.path, endpoint=endpoint.__name__):
+                    model = endpoint.__globals__[call.args[0].id]
+                    kwargs = {kw.arg: None for kw in call.keywords if kw.arg != "response_handler"}
+                    inspect.signature(model).bind(*[None for _ in call.args[1:]], **kwargs)
+                    checked += 1
+        self.assertGreaterEqual(checked, 100)
+
     def test_required_route_surface_is_registered(self) -> None:
         registered = _route_methods()
         missing = [route for route in REQUIRED_ROUTES if route not in registered]
