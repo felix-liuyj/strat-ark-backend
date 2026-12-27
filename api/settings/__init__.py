@@ -154,7 +154,7 @@ async def export_data_endpoint(
     "/settings/data/clear",
     response_model=BaseResponseModel[DataActionResponseData],
     summary="清除数据",
-    description="清除行情缓存或当前用户全部 Bot 与策略相关数据，危险操作由前端二次确认。",
+    description="移除当前用户已停止且无关联实例的机器人和自定义策略配置，保留历史记录。旧行情缓存请求不执行删除。",
     tags=["StratArk/系统设置"],
 )
 async def clear_data_endpoint(

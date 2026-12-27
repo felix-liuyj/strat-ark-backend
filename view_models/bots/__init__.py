@@ -17,6 +17,7 @@ from typing import Any
 
 from fastapi import Request
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from forms.bot import BotCreateForm, BotSettingsUpdateForm, BotUpdateForm
@@ -45,6 +46,7 @@ from responses.bot import (
     BotSignalAlignmentResponseData,
     BotTradeResponseData,
 )
+from view_models.bots.cleanup import check_dependencies, detach_history
 from view_models.common.base import BaseViewModel
 
 __all__ = (
@@ -516,7 +518,7 @@ class UpdateBotSettingsViewModel(_AuthedBotViewModel):
 
 
 class DeleteBotViewModel(_AuthedBotViewModel):
-    """删除机器人（先停容器再删配置）。"""
+    """删除机器人（只移除已停止的实例和配置）。"""
 
     def __init__(self, request: Request, db: AsyncSession, checker: PermissionChecker, bot_id: int) -> None:
         super().__init__(request=request, db=db, checker=checker)
@@ -525,22 +527,38 @@ class DeleteBotViewModel(_AuthedBotViewModel):
     async def before(self) -> None:
         await super().before()
         self.checker.require_auth()
-        bot = await self._load_owned_bot(self.bot_id)
+        user_id = int(self.checker.user_id)
+        bot = await self.db.scalar(select(Bot).where(Bot.id == self.bot_id, Bot.user_id == user_id).with_for_update())
         if bot is None:
             self.not_found("机器人不存在")
             return
 
+        await check_dependencies(self.db, user_id, [bot], [])
+        try:
+            await detach_history(self.db, user_id, [bot.id], [])
+            await self.db.delete(bot)
+            await self.db.flush()
+        except IntegrityError:
+            await self.db.rollback()
+            self.operating_failed("机器人仍被引用，请核对关联记录后重试")
+            return
         if bot.container_ref:
             orchestrator = await _load_orchestrator(self.db)
             try:
                 instance = await freqtrade_service.get_instance(orchestrator, bot.container_ref)
                 if instance is not None:
+                    if instance.status not in {"exited", "created"}:
+                        await self.db.rollback()
+                        self.operating_failed("实例尚未停止，请先停止机器人")
+                        return
                     await freqtrade_service.remove_instance(orchestrator, bot.container_ref)
-            except FreqtradeUnavailableError as exc:
+                    if await freqtrade_service.get_instance(orchestrator, bot.container_ref) is not None:
+                        raise FreqtradeUnavailableError("实例仍然存在")
+            except FreqtradeUnavailableError:
+                await self.db.rollback()
                 # 实例可能仍在运行：编排器不可达时拒绝删除，避免泄漏脱管的运行实例。
-                self.operating_failed(f"{exc}；为避免实例脱管，请先恢复编排器后再删除")
+                self.operating_failed("无法确认实例已移除，请检查编排器连接后重试")
                 return
-        await self.db.delete(bot)
         await self.db.commit()
         self.operating_successfully()
 

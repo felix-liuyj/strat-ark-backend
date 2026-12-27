@@ -13,7 +13,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import Request
-from sqlalchemy import delete, select
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from forms.settings import (
@@ -23,16 +24,13 @@ from forms.settings import (
     PromptTemplateForm,
     UpdateConfigGroupForm,
 )
-from libs import redis_cache
 from libs.auth.permissions import PermissionChecker
 from libs.crypto import CIPHER_PREFIX, decrypt_text, encrypt_text
 from libs.integrations.data_ops import test_llm_gateway
 from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum
 from models.backtests import BacktestTask
-from models.bot import Bot
 from models.settings import SystemConfig, SystemConfigGroupEnum
-from models.strategy import Strategy, StrategyVersion
-from models.trade import Order, Position, Trade
+from models.trade import Trade
 from responses.settings import (
     ConfigGroupResponseData,
     DataActionResponseData,
@@ -40,6 +38,7 @@ from responses.settings import (
     PromptTemplateResponseData,
     SettingsOverviewResponseData,
 )
+from view_models.bots.cleanup import clear_configurations
 from view_models.common.base import BaseViewModel
 
 __all__ = (
@@ -464,7 +463,7 @@ class ExportDataViewModel(BaseViewModel):
 
 
 class ClearDataViewModel(BaseViewModel):
-    """清除当前用户数据或系统行情缓存。"""
+    """移除当前用户的机器人和策略配置。"""
 
     audit_action = AuditActionEnum.DELETE
     audit_resource = "data"
@@ -488,11 +487,17 @@ class ClearDataViewModel(BaseViewModel):
 
         target = self.form.target.strip()
         if target == _CLEAR_TARGET_MARKET:
-            count = await _clear_market_cache()
-            message = f"已清除 {count} 条行情缓存"
+            self.nothing_changed()
+            self.message = "行情缓存保存在浏览器中，请刷新页面后清除"
+            return
         elif target == _CLEAR_TARGET_BOTS:
-            count = await _clear_bots_and_strategies(self.db, int(self.checker.user_id))
-            message = f"已清除 {count} 条 Bot / 策略相关记录"
+            try:
+                count = await clear_configurations(self.db, int(self.checker.user_id))
+            except IntegrityError:
+                await self.db.rollback()
+                self.operating_failed("配置仍被引用，请核对关联记录后重试")
+                return
+            message = f"已清除 {count} 项机器人与策略配置"
         else:
             self.illegal_parameters("清除目标不支持")
             return
@@ -611,35 +616,16 @@ def _serialize_rows(rows: list[dict[str, Any]], fmt: str) -> str:
     out = io.StringIO()
     writer = csv.DictWriter(out, fieldnames=fieldnames)
     writer.writeheader()
-    writer.writerows(rows)
+    for row in rows:
+        writer.writerow({key: _csv_value(value) for key, value in row.items()})
     return out.getvalue()
 
 
-async def _clear_market_cache() -> int:
-    keys = [key async for key in redis_cache.scan_iter(match="market:*")]
-    if not keys:
-        return 0
-    await redis_cache.delete(*keys)
-    return len(keys)
-
-
-async def _clear_bots_and_strategies(db: AsyncSession, user_id: int) -> int:
-    strategy_ids = select(Strategy.id).where(Strategy.user_id == user_id)
-    statements = [
-        delete(Order).where(Order.user_id == user_id),
-        delete(Position).where(Position.user_id == user_id),
-        delete(Trade).where(Trade.user_id == user_id),
-        delete(BacktestTask).where(BacktestTask.user_id == user_id),
-        delete(Bot).where(Bot.user_id == user_id),
-        delete(StrategyVersion).where(StrategyVersion.strategy_id.in_(strategy_ids)),
-        delete(Strategy).where(Strategy.user_id == user_id),
-    ]
-    count = 0
-    for statement in statements:
-        result = await db.execute(statement)
-        count += result.rowcount or 0
-    await db.commit()
-    return count
+def _csv_value(value: Any) -> Any:
+    # 文本不应在表格软件中被当作公式执行，金额等数值保留数值语义。
+    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
 
 
 async def _get_template_row(db: AsyncSession, user_id: int, template_id: str) -> SystemConfig | None:
