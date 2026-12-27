@@ -1,17 +1,16 @@
-"""轻量回测引擎。
-
-基于真实行情 K 线执行买入并持有基线回测，用于当前同步回测接口。这里不生成演示
-行情；行情源不可用时抛出业务异常，由 ViewModel 保存失败任务并返回错误。
-"""
+"""调用 Freqtrade 隔离回测，核对实际交易与期末余额，按 UTC 汇总已实现权益。"""
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from itertools import pairwise
-from statistics import mean, pstdev
+from datetime import UTC, date, datetime, timedelta
+from statistics import mean
 
-from libs.integrations import market_data
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from libs.integrations.freqtrade import OrchestratorConfig
 
 __all__ = (
     "BacktestDataUnavailableError",
@@ -75,58 +74,84 @@ def _pct(value: float) -> float:
     return round(value * 100, 4)
 
 
-def _safe_ratio(upside: float, downside: float) -> float:
-    if downside == 0:
-        return round(upside, 4) if upside > 0 else 0.0
-    return round(upside / abs(downside), 4)
+class _Trade(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+    pair: str
+    profit_abs: float
+    close_timestamp: int
+    trade_duration: float = Field(ge=0)
 
 
-def _sharpe(returns: list[float]) -> float:
-    if len(returns) < 2:
-        return 0.0
-    volatility = pstdev(returns)
-    if volatility == 0:
-        return 0.0
-    return round(mean(returns) / volatility * math.sqrt(len(returns)), 4)
+class _Report(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+    strategy_name: str
+    timeframe: str
+    starting_balance: float = Field(gt=0)
+    final_balance: float
+    total_trades: int
+    trades: list[_Trade]
+    profit_factor: float
+    cagr: float
+    sharpe: float
+    max_drawdown_account: float
+    backtest_start_ts: int
+    backtest_end_ts: int
 
 
-def _cagr(initial_balance: float, final_balance: float, first_ts: int, last_ts: int) -> float:
-    if final_balance <= 0:
-        return -100.0
-    years = max((last_ts - first_ts) / 86400 / 365, 1 / 365)
-    return _pct((final_balance / initial_balance) ** (1 / years) - 1)
+def _date(timestamp: int) -> date:
+    return datetime.fromtimestamp(timestamp / 1000, tz=UTC).date()
 
 
-def _daily_returns(closes: list[float], cost_rate: float) -> list[DailyReturnPoint]:
-    points: list[DailyReturnPoint] = []
-    for index, (previous, current) in enumerate(pairwise(closes), start=1):
-        if previous <= 0:
-            continue
-        points.append(DailyReturnPoint(day=index, value=_pct((current - previous) / previous - cost_rate)))
-    return points
-
-
-def _equity_and_drawdown(
-    closes: list[float],
-    initial_balance: float,
-    cost_rate: float,
-) -> tuple[list[EquityPoint], list[DrawdownPoint]]:
-    units = initial_balance * (1 - cost_rate) / closes[0]
-    peak = initial_balance
-    equity_points: list[EquityPoint] = []
-    drawdown_points: list[DrawdownPoint] = []
-    for index, close in enumerate(closes):
-        value = round(units * close * (1 - cost_rate), 4)
-        peak = max(peak, value)
-        drawdown = (value - peak) / peak if peak > 0 else 0.0
-        equity_points.append(EquityPoint(x=index, value=value))
-        drawdown_points.append(DrawdownPoint(x=index, value=_pct(drawdown)))
-    return equity_points, drawdown_points
+def _summarize(report: _Report, symbol: str, start: date, end: date) -> BacktestRunResult:
+    step = {"5m": 5, "15m": 15, "1h": 60, "4h": 240, "1d": 1440}[report.timeframe]
+    first = int(datetime.combine(start, datetime.min.time(), UTC).timestamp()) * 1000
+    last = first + ((end - start).days + 1) * 86400000 - step * 60000
+    if report.backtest_start_ts != first or report.backtest_end_ts != last:
+        raise BacktestDataUnavailableError("历史行情未覆盖完整日期，请缩短日期范围")
+    changes: dict[date, float] = {}
+    for trade in report.trades:
+        day = _date(trade.close_timestamp)
+        if trade.pair != symbol or not start <= day <= end:
+            raise BacktestDataUnavailableError("成交记录与本次回测条件不符")
+        changes[day] = changes.get(day, 0.0) + trade.profit_abs
+    balance = peak = report.starting_balance
+    equity = [EquityPoint(0, balance)]
+    drawdown = [DrawdownPoint(0, 0.0)]
+    daily: list[DailyReturnPoint] = []
+    for offset in range((end - start).days + 1):
+        change = changes.get(start + timedelta(days=offset), 0.0)
+        daily.append(DailyReturnPoint(offset + 1, _pct(change / balance) if balance > 0 else 0.0))
+        balance += change
+        peak = max(balance, peak)
+        equity.append(EquityPoint(offset + 1, round(balance, 8)))
+        drawdown.append(DrawdownPoint(offset + 1, _pct(balance / peak - 1)))
+    if not math.isclose(report.final_balance, balance, abs_tol=0.0001, rel_tol=1e-7):
+        raise BacktestDataUnavailableError("回测成交与期末权益不一致，请重新运行")
+    total = _pct(balance / report.starting_balance - 1)
+    count = len(report.trades)
+    return BacktestRunResult(
+        total_return=total,
+        cagr=_pct(report.cagr),
+        max_drawdown=-abs(_pct(report.max_drawdown_account)),
+        sharpe=report.sharpe,
+        win_rate=_pct(sum(t.profit_abs > 0 for t in report.trades) / count) if count else 0,
+        profit_factor=report.profit_factor,
+        avg_duration_hours=round(mean(t.trade_duration for t in report.trades) / 60, 4) if count else 0,
+        trades=count,
+        best_pair=symbol if count else "",
+        worst_pair=symbol if count else "",
+        final_balance=report.final_balance,
+        equity_curve=equity,
+        drawdown_curve=drawdown,
+        daily_returns=daily,
+        pair_returns=[PairReturn(symbol, total)] if count else [],
+    )
 
 
 async def run_backtest(
     *,
-    strategy_name: str,
+    config: OrchestratorConfig,
+    strategy_class: str,
     symbol: str,
     timeframe: str,
     start_date: str,
@@ -135,48 +160,34 @@ async def run_backtest(
     fee_rate: float,
     slippage_rate: float,
 ) -> BacktestRunResult:
-    """执行真实行情回测。
-
-    当前策略源码尚未接入 Freqtrade 回测进程，因此这里使用真实 K 线上的买入并持有基线
-    产出可审计指标；后续接入 Freqtrade 时保持同一结果 DTO 即可。
-    """
-    del strategy_name, start_date, end_date
-    candles = await market_data.build_candles(symbol, count=240, interval=timeframe)
-    if len(candles) < 2:
-        raise BacktestDataUnavailableError("无法获取真实历史行情，回测任务未执行")
-
-    cost_rate = max(fee_rate, 0.0) + max(slippage_rate, 0.0)
-    closes = [candle.close for candle in candles if candle.close > 0]
-    if len(closes) < 2:
-        raise BacktestDataUnavailableError("历史行情数据不足，回测任务未执行")
-
-    equity_curve, drawdown_curve = _equity_and_drawdown(closes, initial_balance, cost_rate)
-    daily_returns = _daily_returns(closes, cost_rate)
-    positives = [point.value for point in daily_returns if point.value > 0]
-    negatives = [point.value for point in daily_returns if point.value < 0]
-    final_balance = equity_curve[-1].value
-    total_return = _pct((final_balance - initial_balance) / initial_balance)
-    pair = PairReturn(name=symbol.upper(), value=total_return)
-
-    first_ts = candles[0].ts
-    last_ts = candles[-1].ts
-    duration_hours = max((last_ts - first_ts) / 3600, 0.0)
-    trade_count = max(len(daily_returns), 1)
-
-    return BacktestRunResult(
-        total_return=total_return,
-        cagr=_cagr(initial_balance, final_balance, first_ts, last_ts),
-        max_drawdown=min((point.value for point in drawdown_curve), default=0.0),
-        sharpe=_sharpe([point.value for point in daily_returns]),
-        win_rate=round(len(positives) / len(daily_returns) * 100, 4) if daily_returns else 0.0,
-        profit_factor=_safe_ratio(sum(positives), sum(negatives)),
-        avg_duration_hours=round(duration_hours / trade_count, 4),
-        trades=trade_count,
-        best_pair=pair.name,
-        worst_pair=pair.name,
-        final_balance=final_balance,
-        equity_curve=equity_curve,
-        drawdown_curve=drawdown_curve,
-        daily_returns=daily_returns,
-        pair_returns=[pair],
-    )
+    if not strategy_class:
+        raise BacktestDataUnavailableError("策略尚无已审核的引擎实现，请选择可运行的策略")
+    if not config.ready:
+        raise BacktestDataUnavailableError("请先在引擎管理中配置 Freqtrade 编排器")
+    payload = {
+        "strategy": strategy_class,
+        "symbol": symbol,
+        "timeframe": timeframe,
+        "start": start_date,
+        "end": end_date,
+        "balance": initial_balance,
+        # Freqtrade 的 fee 在开仓、平仓时各计一次；滑点按固定单边成本计入。
+        "cost": fee_rate + slippage_rate,
+    }
+    try:
+        async with httpx.AsyncClient(timeout=225) as client:
+            response = await client.post(
+                f"{config.url}/backtests", json=payload, headers={"Authorization": f"Bearer {config.token}"}
+            )
+            response.raise_for_status()
+            report = _Report.model_validate(response.json())
+        if (
+            report.strategy_name != strategy_class
+            or report.timeframe != timeframe
+            or report.starting_balance != initial_balance
+            or report.total_trades != len(report.trades)
+        ):
+            raise BacktestDataUnavailableError("回测结果与请求条件不一致，请重新运行")
+        return _summarize(report, symbol, date.fromisoformat(start_date), date.fromisoformat(end_date))
+    except (httpx.HTTPError, ValidationError, ValueError, OverflowError, OSError) as exc:
+        raise BacktestDataUnavailableError("未取得完整回测结果，请检查行情区间和引擎连接后重试") from exc

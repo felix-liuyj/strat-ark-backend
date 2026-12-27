@@ -409,8 +409,12 @@ class CreateBotViewModel(_AuthedBotViewModel):
             self.illegal_parameters("交易所账户无效")
             return
         strategy = await self.db.get(Strategy, self.form.strategyId)
-        if strategy is None or (strategy.user_id is not None and strategy.user_id != user_id):
+        if strategy is None or (not strategy.is_builtin and strategy.user_id != user_id):
             self.illegal_parameters("策略无效")
+            return
+
+        if not strategy.freqtrade_class:
+            self.illegal_parameters("请选择有引擎实现的策略")
             return
 
         # 创建即落库；运行模式默认 dry_run，live 仍需经 live-enable 强确认链路。

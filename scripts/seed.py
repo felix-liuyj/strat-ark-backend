@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from configs.catalogs import ENGINE_CATALOG, PLAN_CATALOG
 from libs.ctrl.db.sqlalchemy import init_db, new_async_session
+from libs.integrations.strategy_templates import PARAMS
 from models.engine import Engine, EngineStatusEnum
 from models.strategy import Strategy, StrategyRiskEnum, StrategyStatusEnum, StrategyTypeEnum
 from models.subscription import Plan
@@ -35,11 +36,7 @@ BUILTIN_STRATEGIES: list[dict] = [
         "market": "strategy.marketTrend",
         "risk": StrategyRiskEnum.MEDIUM,
         "status": StrategyStatusEnum.AVAILABLE,
-        "backtest_return": "+18.4%",
-        "max_drawdown": "-7.2%",
-        "win_rate": "57%",
-        "sharpe": "1.84",
-        "params": [["EMA Fast", "21"], ["EMA Slow", "55"], ["RSI Period", "14"], ["RSI Threshold", "52"]],
+        "params": PARAMS["TrendEmaRsiV1"],
         "tags": ["strategy.catTrend", "EMA", "RSI"],
         "description": "strategy.desc.trend",
     },
@@ -53,11 +50,7 @@ BUILTIN_STRATEGIES: list[dict] = [
         "market": "strategy.marketRange",
         "risk": StrategyRiskEnum.MEDIUM,
         "status": StrategyStatusEnum.AVAILABLE,
-        "backtest_return": "+11.2%",
-        "max_drawdown": "-5.1%",
-        "win_rate": "61%",
-        "sharpe": "1.52",
-        "params": [["BB Period", "20"], ["BB Std", "2.0"], ["RSI Period", "14"]],
+        "params": PARAMS["MeanReversionBB"],
         "tags": ["strategy.catRange", "Bollinger", "strategy.typeMeanRev"],
         "description": "strategy.desc.meanRev",
     },
@@ -71,11 +64,7 @@ BUILTIN_STRATEGIES: list[dict] = [
         "market": "strategy.marketBreakout",
         "risk": StrategyRiskEnum.HIGH,
         "status": StrategyStatusEnum.TESTING,
-        "backtest_return": "+24.6%",
-        "max_drawdown": "-12.3%",
-        "win_rate": "48%",
-        "sharpe": "1.36",
-        "params": [["Channel", "20"], ["ATR Period", "14"], ["ATR Mult", "1.5"]],
+        "params": PARAMS["DonchianBreakout"],
         "tags": ["strategy.catBreakout", "Donchian", "ATR"],
         "description": "strategy.desc.breakout",
     },
@@ -89,11 +78,7 @@ BUILTIN_STRATEGIES: list[dict] = [
         "market": "strategy.marketGuard",
         "risk": StrategyRiskEnum.LOW,
         "status": StrategyStatusEnum.AVAILABLE,
-        "backtest_return": "—",
-        "max_drawdown": "—",
-        "win_rate": "—",
-        "sharpe": "—",
-        "params": [["Max DD", "10%"], ["Daily Loss", "3%"], ["Vol Filter", "on"]],
+        "params": PARAMS["RiskGuardOverlay"],
         "tags": ["strategy.catRisk", "Drawdown", "Volatility"],
         "description": "strategy.desc.riskGuard",
     },

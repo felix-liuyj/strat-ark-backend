@@ -12,7 +12,7 @@ WORKDIR /app
 COPY freqtrade-orchestrator/requirements.txt ./
 RUN pip install -r requirements.txt
 
-COPY freqtrade-orchestrator/app.py freqtrade-orchestrator/entrypoint.sh ./
+COPY freqtrade-orchestrator/app.py freqtrade-orchestrator/backtest_runner.py freqtrade-orchestrator/entrypoint.sh ./
 # user_data 种子（基础 config + 内置策略），entrypoint 启动时写入共享卷
 COPY freqtrade/user_data /seed/user_data
 RUN chmod +x entrypoint.sh

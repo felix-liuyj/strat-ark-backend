@@ -5,15 +5,17 @@
 """
 
 import re
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import Request
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from forms.backtests import BacktestCreateForm
 from forms.strategy import StrategyCreateForm, StrategyImportForm, StrategyUpdateForm
 from libs.auth.permissions import PermissionChecker
-from libs.integrations import backtest_engine
+from libs.integrations.strategy_templates import PARAMS, TEMPLATES, template_source
 from models.backtests import BacktestStatusEnum, BacktestTask
 from models.strategy import (
     Strategy,
@@ -28,6 +30,7 @@ from responses.strategy import (
     StrategyListItemResponseData,
     StrategyVersionResponseData,
 )
+from view_models.backtests import execute_backtest
 from view_models.common.base import BaseViewModel
 
 __all__ = (
@@ -56,13 +59,6 @@ _STATUS_LABELS: dict[StrategyStatusEnum, str] = {
     StrategyStatusEnum.AVAILABLE: "strategy.statusActive",
     StrategyStatusEnum.TESTING: "strategy.statusTesting",
 }
-_DEFAULT_PARAMS: dict[StrategyTypeEnum, list[list[str]]] = {
-    StrategyTypeEnum.TREND: [["EMA Fast", "21"], ["EMA Slow", "55"], ["Stoploss", "-6%"]],
-    StrategyTypeEnum.MEAN_REVERSION: [["RSI Period", "14"], ["BB Period", "20"], ["Stoploss", "-4%"]],
-    StrategyTypeEnum.BREAKOUT: [["Channel Period", "20"], ["ATR Period", "14"], ["Stoploss", "-9%"]],
-    StrategyTypeEnum.AI_ASSISTED: [["Min Confidence", "0.65"], ["Position Size", "3%"], ["Stoploss", "-5%"]],
-    StrategyTypeEnum.RISK_GUARD: [["Max Drawdown", "-10%"], ["Daily Loss", "-3%"], ["Leverage Cap", "3x"]],
-}
 _SYMBOL_PATTERN = re.compile(r"\b[A-Z0-9]{2,15}/[A-Z0-9]{2,15}\b")
 
 
@@ -71,27 +67,41 @@ def _extract_symbol(value: str) -> str | None:
     return match.group(0) if match else None
 
 
-def _build_source_preview(name: str, timeframe: str, params: list[list[str]]) -> str:
-    """根据策略参数生成源码预览（类名去非字母、stoploss 字面量）。"""
-    class_name = re.sub(r"[^A-Za-z]", "", name) or "Strategy"
-    tf = timeframe.split(" ")[0].split("/")[0].strip() or "15m"
-    stop_value = "-0.06"
-    for key, value in params:
-        if re.search(r"stop", key, re.IGNORECASE):
-            stop_value = value.replace("%", "").replace("-", "-0.0")
-            break
-    return (
-        f"# {name}\n"
-        f"class {class_name}(IStrategy):\n"
-        f"    timeframe = '{tf}'\n"
-        f"    stoploss = {stop_value}\n"
-        f"    def populate_entry_trend(self, df):\n"
-        f"        # 规则化入场，由风控最终拦截\n"
-        f"        return df"
+def _curve(task: BacktestTask | None) -> str:
+    if task is None:
+        return ""
+    values = [point["value"] for point in task.result_series.get("equityCurve", [])]
+    if len(values) < 2:
+        return ""
+    low, high = min(values), max(values)
+    points = []
+    for i, value in enumerate(values):
+        x = 720 * i / (len(values) - 1)
+        y = 90 if low == high else 170 - (value - low) * 160 / (high - low)
+        points.append(f"{x:.2f},{y:.2f}")
+    return "M" + " L".join(points)
+
+
+async def _latest(db: AsyncSession, user_id: int, ids: list[int]) -> dict[int, BacktestTask]:
+    if not ids:
+        return {}
+    latest = (
+        select(func.max(BacktestTask.id))
+        .join(Strategy, Strategy.id == BacktestTask.strategy_id)
+        .where(
+            BacktestTask.user_id == user_id,
+            BacktestTask.strategy_id.in_(ids),
+            BacktestTask.status == BacktestStatusEnum.COMPLETED,
+            Strategy.freqtrade_class != "",
+            BacktestTask.result_series["strategyClass"].as_string() == Strategy.freqtrade_class,
+        )
+        .group_by(BacktestTask.strategy_id)
     )
+    rows = await db.scalars(select(BacktestTask).where(BacktestTask.id.in_(latest)))
+    return {row.strategy_id: row for row in rows if row.strategy_id is not None}
 
 
-def _build_list_item(strategy: Strategy) -> StrategyListItemResponseData:
+def _build_list_item(strategy: Strategy, task: BacktestTask | None = None) -> StrategyListItemResponseData:
     return StrategyListItemResponseData(
         id=strategy.id,
         name=strategy.name,
@@ -105,8 +115,9 @@ def _build_list_item(strategy: Strategy) -> StrategyListItemResponseData:
         riskLabel=_RISK_LABELS.get(strategy.risk, "strategy.riskMed"),
         status=strategy.status,
         statusLabel=_STATUS_LABELS.get(strategy.status, "strategy.statusActive"),
-        backtestReturn=strategy.backtest_return,
-        maxDrawdown=strategy.max_drawdown,
+        runnable=bool(strategy.freqtrade_class),
+        backtestReturn=f"{task.total_return:+.2f}%" if task and task.total_return is not None else "—",
+        maxDrawdown=f"{task.max_drawdown:.2f}%" if task and task.max_drawdown is not None else "—",
         isBuiltin=strategy.is_builtin,
     )
 
@@ -121,28 +132,21 @@ def _build_version_data(version: StrategyVersion) -> StrategyVersionResponseData
     )
 
 
-def _build_detail(strategy: Strategy, versions: list[StrategyVersion]) -> StrategyDetailResponseData:
-    base = _build_list_item(strategy).model_dump()
+def _build_detail(
+    strategy: Strategy, versions: list[StrategyVersion], task: BacktestTask | None = None
+) -> StrategyDetailResponseData:
+    base = _build_list_item(strategy, task).model_dump()
     return StrategyDetailResponseData(
         **base,
-        winRate=strategy.win_rate,
-        sharpe=strategy.sharpe,
-        equityCurve=strategy.equity_curve,
-        params=strategy.params,
+        winRate=f"{task.win_rate:.2f}%" if task and task.win_rate is not None else "—",
+        sharpe=f"{task.sharpe:.2f}" if task and task.sharpe is not None else "—",
+        equityCurve=_curve(task),
+        params=PARAMS.get(strategy.freqtrade_class, strategy.params),
         tags=strategy.tags,
-        sourceCode=strategy.source_code,
+        sourceCode=strategy.source_code or template_source(strategy.freqtrade_class),
         description=strategy.description,
         versions=[_build_version_data(version) for version in versions],
     )
-
-
-def _serialize_backtest_series(result: backtest_engine.BacktestRunResult) -> dict:
-    return {
-        "equityCurve": [{"x": point.x, "value": point.value} for point in result.equity_curve],
-        "drawdownCurve": [{"x": point.x, "value": point.value} for point in result.drawdown_curve],
-        "dailyReturns": [{"day": point.day, "value": point.value} for point in result.daily_returns],
-        "pairReturns": [{"name": point.name, "value": point.value} for point in result.pair_returns],
-    }
 
 
 class _AuthedStrategyViewModel(BaseViewModel):
@@ -153,10 +157,10 @@ class _AuthedStrategyViewModel(BaseViewModel):
 
     async def _load_visible_strategy(self, strategy_id: int) -> Strategy | None:
         """加载内置或本人私有策略，其它用户私有策略视为不可见。"""
-        strategy = await self.db.get(Strategy, strategy_id)
+        strategy = await self.db.get(Strategy, strategy_id, with_for_update=self.request.method == "PUT")
         if strategy is None:
             return None
-        if strategy.user_id is not None and strategy.user_id != int(self.checker.user_id):
+        if not strategy.is_builtin and strategy.user_id != int(self.checker.user_id):
             return None
         return strategy
 
@@ -169,11 +173,12 @@ class ListStrategiesViewModel(_AuthedStrategyViewModel):
         self.checker.require_auth()
         statement = (
             select(Strategy)
-            .where(or_(Strategy.user_id.is_(None), Strategy.user_id == int(self.checker.user_id)))
+            .where(or_(Strategy.is_builtin.is_(True), Strategy.user_id == int(self.checker.user_id)))
             .order_by(Strategy.is_builtin.desc(), Strategy.id.asc())
         )
         strategies = (await self.db.scalars(statement)).all()
-        self.operating_successfully([_build_list_item(strategy) for strategy in strategies])
+        latest = await _latest(self.db, int(self.checker.user_id), [s.id for s in strategies])
+        self.operating_successfully([_build_list_item(s, latest.get(s.id)) for s in strategies])
 
 
 class GetStrategyDetailViewModel(_AuthedStrategyViewModel):
@@ -204,7 +209,8 @@ class GetStrategyDetailViewModel(_AuthedStrategyViewModel):
                 .order_by(StrategyVersion.is_current.desc(), StrategyVersion.id.desc())
             )
         ).all()
-        self.operating_successfully(_build_detail(strategy, list(versions)))
+        latest = await _latest(self.db, int(self.checker.user_id), [strategy.id])
+        self.operating_successfully(_build_detail(strategy, list(versions), latest.get(strategy.id)))
 
 
 class ListStrategyVersionsViewModel(_AuthedStrategyViewModel):
@@ -258,7 +264,10 @@ class CreateStrategyViewModel(_AuthedStrategyViewModel):
             self.illegal_parameters("策略名称不能为空")
             return
 
-        params: list[list[str]] = self.form.params or _DEFAULT_PARAMS.get(self.form.strategyType, [])
+        template = TEMPLATES.get(self.form.strategyType, "")
+        params = self.form.params if self.form.params is not None else PARAMS.get(template, [])
+        if params != PARAMS.get(template):
+            template = ""
         strategy = Strategy(
             user_id=int(self.checker.user_id),
             name=name,
@@ -269,24 +278,23 @@ class CreateStrategyViewModel(_AuthedStrategyViewModel):
             is_builtin=False,
             params=params,
             tags=[_TYPE_LABELS.get(self.form.strategyType, ""), self.form.timeframe],
-            source_code=_build_source_preview(name, self.form.timeframe, params),
+            freqtrade_class=template,
             description=(self.form.description or "").strip(),
         )
         self.db.add(strategy)
         await self.db.flush()
 
-        self.db.add(
-            StrategyVersion(
-                strategy_id=strategy.id,
-                version="v1.0",
-                is_current=True,
-                changelog="初版创建",
-                params_snapshot=params,
-            )
+        initial = StrategyVersion(
+            strategy_id=strategy.id,
+            version="v1.0",
+            is_current=True,
+            changelog="初版创建",
+            params_snapshot=params,
         )
+        self.db.add(initial)
         await self.db.commit()
         await self.db.refresh(strategy)
-        self.operating_successfully(_build_detail(strategy, []))
+        self.operating_successfully(_build_detail(strategy, [initial]))
 
 
 class ImportStrategyViewModel(_AuthedStrategyViewModel):
@@ -313,7 +321,10 @@ class ImportStrategyViewModel(_AuthedStrategyViewModel):
             self.illegal_parameters("策略源码不能为空")
             return
 
-        params = _DEFAULT_PARAMS.get(self.form.strategyType, [])
+        template = TEMPLATES.get(self.form.strategyType, "")
+        if self.form.sourceCode.strip() != template_source(template):
+            template = ""
+        params = PARAMS.get(template, [])
         strategy = Strategy(
             user_id=int(self.checker.user_id),
             name=name,
@@ -323,23 +334,24 @@ class ImportStrategyViewModel(_AuthedStrategyViewModel):
             is_builtin=False,
             params=params,
             tags=[_TYPE_LABELS.get(self.form.strategyType, ""), "导入"],
+            market=(self.form.market or "").strip(),
+            freqtrade_class=template,
             source_code=self.form.sourceCode.strip(),
             description="由 Freqtrade 策略文件导入",
         )
         self.db.add(strategy)
         await self.db.flush()
-        self.db.add(
-            StrategyVersion(
-                strategy_id=strategy.id,
-                version="v1.0",
-                is_current=True,
-                changelog="导入初始版本",
-                params_snapshot=params,
-            )
+        initial = StrategyVersion(
+            strategy_id=strategy.id,
+            version="v1.0",
+            is_current=True,
+            changelog="导入初始版本",
+            params_snapshot=params,
         )
+        self.db.add(initial)
         await self.db.commit()
         await self.db.refresh(strategy)
-        self.operating_successfully(_build_detail(strategy, []))
+        self.operating_successfully(_build_detail(strategy, [initial]))
 
 
 class UpdateStrategyViewModel(_AuthedStrategyViewModel):
@@ -386,14 +398,32 @@ class UpdateStrategyViewModel(_AuthedStrategyViewModel):
             strategy.market = self.form.market.strip()
             changes["market"] = strategy.market
         if self.form.params is not None:
+            template = TEMPLATES.get(strategy.strategy_type, "")
+            if strategy.params != self.form.params:
+                matches = self.form.params == PARAMS.get(template)
+                trusted = not strategy.source_code or strategy.source_code.strip() == template_source(template)
+                strategy.freqtrade_class = template if matches and trusted else ""
             strategy.params = self.form.params
-            strategy.source_code = _build_source_preview(strategy.name, strategy.timeframe, self.form.params)
             changes["params"] = self.form.params
 
-        if not changes:
+        if not changes or not self.db.is_modified(strategy):
             self.nothing_changed()
             return
-
+        previous = list(
+            await self.db.scalars(select(StrategyVersion).where(StrategyVersion.strategy_id == strategy.id))
+        )
+        for version in previous:
+            version.is_current = False
+        labels = {"name": "名称", "description": "描述", "market": "市场", "params": "参数", "timeframe": "周期"}
+        self.db.add(
+            StrategyVersion(
+                strategy_id=strategy.id,
+                version=f"v1.{len(previous)}",
+                is_current=True,
+                changelog="更新" + "、".join(labels[k] for k in changes),
+                params_snapshot=strategy.params,
+            )
+        )
         await self.db.commit()
         await self.db.refresh(strategy)
         versions = (
@@ -403,7 +433,8 @@ class UpdateStrategyViewModel(_AuthedStrategyViewModel):
                 .order_by(StrategyVersion.is_current.desc(), StrategyVersion.id.desc())
             )
         ).all()
-        self.operating_successfully(_build_detail(strategy, list(versions)))
+        latest = await _latest(self.db, int(self.checker.user_id), [strategy.id])
+        self.operating_successfully(_build_detail(strategy, list(versions), latest.get(strategy.id)))
 
 
 class SubmitStrategyBacktestViewModel(_AuthedStrategyViewModel):
@@ -431,60 +462,19 @@ class SubmitStrategyBacktestViewModel(_AuthedStrategyViewModel):
         if symbol is None:
             self.illegal_parameters("策略未配置可回测交易对，请先填写如 BTC/USDT 的适用市场")
             return
-        task = BacktestTask(
-            user_id=int(self.checker.user_id),
-            strategy_id=strategy.id,
-            strategy_name=strategy.name,
-            symbol=symbol,
-            timeframe=strategy.timeframe.strip() or "1h",
-            start_date="",
-            end_date="",
-            initial_balance=10000.0,
-            fee_rate=0.0004,
-            slippage_rate=0.0005,
-            status=BacktestStatusEnum.RUNNING,
-        )
-        try:
-            result = await backtest_engine.run_backtest(
-                strategy_name=strategy.name,
+        today = datetime.now(UTC).date()
+        task = await execute_backtest(
+            self.db,
+            int(self.checker.user_id),
+            BacktestCreateForm(
+                strategyId=strategy.id,
+                strategyName=strategy.name,
                 symbol=symbol,
-                timeframe=task.timeframe,
-                start_date=task.start_date,
-                end_date=task.end_date,
-                initial_balance=task.initial_balance,
-                fee_rate=task.fee_rate,
-                slippage_rate=task.slippage_rate,
-            )
-        except backtest_engine.BacktestDataUnavailableError as exc:
-            task.status = BacktestStatusEnum.FAILED
-            task.error_message = str(exc)
-            self.db.add(task)
-            await self.db.commit()
-            self.operating_failed(str(exc))
-            return
-        except Exception as exc:
-            task.status = BacktestStatusEnum.FAILED
-            task.error_message = str(exc)
-            self.db.add(task)
-            await self.db.commit()
-            self.system_error("回测执行失败")
-            return
-        task.total_return = result.total_return
-        task.cagr = result.cagr
-        task.max_drawdown = result.max_drawdown
-        task.sharpe = result.sharpe
-        task.win_rate = result.win_rate
-        task.profit_factor = result.profit_factor
-        task.avg_duration_hours = result.avg_duration_hours
-        task.trades = result.trades
-        task.best_pair = result.best_pair
-        task.worst_pair = result.worst_pair
-        task.final_balance = result.final_balance
-        task.result_series = _serialize_backtest_series(result)
-        task.status = BacktestStatusEnum.COMPLETED
-        self.db.add(task)
-        await self.db.commit()
-        await self.db.refresh(task)
+                timeframe=strategy.timeframe.split("/")[0].strip(),
+                startDate=(today - timedelta(days=30)).isoformat(),
+                endDate=(today - timedelta(days=1)).isoformat(),
+            ),
+        )
         self.operating_successfully(
             StrategyBacktestSubmitResponseData(
                 taskId=str(task.id),

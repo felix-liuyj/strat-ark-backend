@@ -1,14 +1,22 @@
 """回测中心 ViewModel。"""
 
+import asyncio
+import re
+from datetime import UTC, date, datetime, timedelta
+
 from fastapi import Request
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from forms.backtests import BacktestCreateForm
 from libs.auth.permissions import PermissionChecker
+from libs.handler.exceptions import AppServiceException
 from libs.integrations import backtest_engine, trading_agents
+from libs.integrations.freqtrade import resolve_orchestrator_config
 from models.backtests import BacktestStatusEnum, BacktestTask
 from models.engine import EngineKindEnum, get_engine_connection_config
+from models.strategy import Strategy
+from models.user import User
 from responses.backtests import (
     AgentOpinionData,
     BacktestAiReviewData,
@@ -30,12 +38,16 @@ __all__ = (
     "GetBacktestViewModel",
     "ListBacktestsViewModel",
     "ReviewBacktestViewModel",
+    "execute_backtest",
 )
 
 
 def _build_task_summary(task: BacktestTask) -> BacktestTaskData:
     return BacktestTaskData(
         id=task.id,
+        engine="freqtrade"
+        if (task.result_series or {}).get("strategyClass")
+        else ("baseline" if task.status == BacktestStatusEnum.COMPLETED else None),
         strategyName=task.strategy_name,
         symbol=task.symbol,
         timeframe=task.timeframe,
@@ -119,11 +131,132 @@ def _serialize_series(result: backtest_engine.BacktestRunResult) -> dict:
     }
 
 
-async def _save_failed_task(db: AsyncSession, task: BacktestTask, message: str) -> None:
-    task.status = BacktestStatusEnum.FAILED
-    task.error_message = message[:1000]
+def _dates(form: BacktestCreateForm) -> tuple[date, date]:
+    try:
+        start = date.fromisoformat(form.startDate)
+        end = date.fromisoformat(form.endDate)
+    except ValueError as exc:
+        raise AppServiceException("请填写完整的回测日期") from exc
+    if start.year < 2002 or start > end or end >= datetime.now(UTC).date():
+        raise AppServiceException("请按先后顺序选择已结束的 UTC 日期")
+    if form.feeRate + form.slippageRate >= 1:
+        raise AppServiceException("手续费与滑点之和必须小于 100%")
+    return start, end
+
+
+async def _strategy(db: AsyncSession, user_id: int, form: BacktestCreateForm) -> Strategy:
+    match = (
+        Strategy.id == form.strategyId if form.strategyId is not None else Strategy.name == form.strategyName.strip()
+    )
+    found = list(
+        await db.scalars(
+            select(Strategy).where(match, or_(Strategy.user_id == user_id, Strategy.is_builtin.is_(True))).limit(2)
+        )
+    )
+    if len(found) != 1:
+        raise AppServiceException("请重新选择可用的策略")
+    strategy = found[0]
+    if not strategy.freqtrade_class:
+        raise AppServiceException("请先选择有引擎实现的策略，导入源码不能直接运行")
+    return strategy
+
+
+async def _reserve_task(db: AsyncSession, task: BacktestTask) -> None:
+    # 序列化同一账号的受理阶段，运行时释放事务和连接。
+    await db.get(User, task.user_id, with_for_update=True)
+    active = await db.scalars(
+        select(BacktestTask)
+        .where(
+            BacktestTask.user_id == task.user_id,
+            BacktestTask.status == BacktestStatusEnum.RUNNING,
+        )
+        .with_for_update()
+    )
+    now = await db.scalar(select(func.current_timestamp()))
+    for row in active:
+        if row.created_at < now.replace(tzinfo=None) - timedelta(minutes=5):
+            row.status = BacktestStatusEnum.FAILED
+            row.error_message = "回测进程中断，请重新运行"
+        elif all(
+            getattr(row, k) == getattr(task, k)
+            for k in (
+                "strategy_id",
+                "symbol",
+                "timeframe",
+                "start_date",
+                "end_date",
+                "initial_balance",
+                "fee_rate",
+                "slippage_rate",
+            )
+        ):
+            raise AppServiceException("相同回测正在运行，请查看最近任务")
     db.add(task)
     await db.commit()
+
+
+def _complete_task(task: BacktestTask, result: backtest_engine.BacktestRunResult, strategy_class: str) -> None:
+    task.total_return = result.total_return
+    task.cagr = result.cagr
+    task.max_drawdown = result.max_drawdown
+    task.sharpe = result.sharpe
+    task.win_rate = result.win_rate
+    task.profit_factor = result.profit_factor
+    task.avg_duration_hours = result.avg_duration_hours
+    task.trades = result.trades
+    task.best_pair = result.best_pair
+    task.worst_pair = result.worst_pair
+    task.final_balance = result.final_balance
+    task.result_series = _serialize_series(result) | {"strategyClass": strategy_class}
+    task.status = BacktestStatusEnum.COMPLETED
+
+
+async def execute_backtest(db: AsyncSession, user_id: int, form: BacktestCreateForm) -> BacktestTask:
+    start, end = _dates(form)
+    symbol = form.symbol.strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{1,30}/USDT", symbol):
+        raise AppServiceException("请使用 USDT 交易对，例如 BTC/USDT")
+    if form.timeframe not in {"5m", "15m", "1h", "4h", "1d"}:
+        raise AppServiceException("请选择可用的回测周期")
+    strategy = await _strategy(db, user_id, form)
+    config = resolve_orchestrator_config(await get_engine_connection_config(db, EngineKindEnum.FREQTRADE))
+    task = BacktestTask(
+        user_id=user_id,
+        strategy_id=strategy.id,
+        strategy_name=strategy.name,
+        symbol=symbol,
+        timeframe=form.timeframe,
+        start_date=start.isoformat(),
+        end_date=end.isoformat(),
+        initial_balance=form.initialBalance,
+        fee_rate=form.feeRate,
+        slippage_rate=form.slippageRate,
+        status=BacktestStatusEnum.RUNNING,
+    )
+    await _reserve_task(db, task)
+    try:
+        result = await backtest_engine.run_backtest(
+            config=config,
+            strategy_class=strategy.freqtrade_class,
+            symbol=task.symbol,
+            timeframe=task.timeframe,
+            start_date=task.start_date,
+            end_date=task.end_date,
+            initial_balance=task.initial_balance,
+            fee_rate=task.fee_rate,
+            slippage_rate=task.slippage_rate,
+        )
+    except (Exception, asyncio.CancelledError) as exc:
+        task.status = BacktestStatusEnum.FAILED
+        task.error_message = str(exc) if isinstance(exc, backtest_engine.BacktestDataUnavailableError) else "回测中断"
+        await db.commit()
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise AppServiceException(task.error_message) from exc
+    _complete_task(task, result, strategy.freqtrade_class)
+    await db.commit()
+    await db.refresh(task)
+    return task
 
 
 class CreateBacktestViewModel(BaseViewModel):
@@ -145,67 +278,7 @@ class CreateBacktestViewModel(BaseViewModel):
         await super().before()
         self.checker.require_auth()
 
-        symbol = self.form.symbol.strip()
-        strategy_name = self.form.strategyName.strip()
-        if not symbol or not strategy_name:
-            self.illegal_parameters("策略名称与交易对不能为空")
-            return
-        if self.form.initialBalance <= 0:
-            self.illegal_parameters("初始资金必须大于 0")
-            return
-
-        task = BacktestTask(
-            user_id=int(self.checker.user_id),
-            strategy_id=self.form.strategyId,
-            strategy_name=strategy_name,
-            symbol=symbol,
-            timeframe=self.form.timeframe.strip() or "1h",
-            start_date=self.form.startDate.strip(),
-            end_date=self.form.endDate.strip(),
-            initial_balance=self.form.initialBalance,
-            fee_rate=self.form.feeRate,
-            slippage_rate=self.form.slippageRate,
-            status=BacktestStatusEnum.RUNNING,
-        )
-
-        try:
-            result = await backtest_engine.run_backtest(
-                strategy_name=strategy_name,
-                symbol=symbol,
-                timeframe=task.timeframe,
-                start_date=task.start_date,
-                end_date=task.end_date,
-                initial_balance=task.initial_balance,
-                fee_rate=task.fee_rate,
-                slippage_rate=task.slippage_rate,
-            )
-        except backtest_engine.BacktestDataUnavailableError as exc:
-            await _save_failed_task(self.db, task, str(exc))
-            self.operating_failed(str(exc))
-            return
-        except Exception as exc:
-            await _save_failed_task(self.db, task, str(exc))
-            self.system_error("回测执行失败")
-            return
-
-        task.total_return = result.total_return
-        task.cagr = result.cagr
-        task.max_drawdown = result.max_drawdown
-        task.sharpe = result.sharpe
-        task.win_rate = result.win_rate
-        task.profit_factor = result.profit_factor
-        task.avg_duration_hours = result.avg_duration_hours
-        task.trades = result.trades
-        task.best_pair = result.best_pair
-        task.worst_pair = result.worst_pair
-        task.final_balance = result.final_balance
-        task.result_series = _serialize_series(result)
-        task.status = BacktestStatusEnum.COMPLETED
-
-        self.db.add(task)
-        await self.db.commit()
-        await self.db.refresh(task)
-
+        task = await execute_backtest(self.db, int(self.checker.user_id), self.form)
         self.operating_successfully(_build_detail(task))
 
 
@@ -294,6 +367,9 @@ class ReviewBacktestViewModel(BaseViewModel):
             self.illegal_parameters("回测尚未完成，无法复盘")
             return
 
+        if not (task.result_series or {}).get("strategyClass"):
+            self.illegal_parameters("历史基线未执行策略，请重新回测后复盘")
+            return
         gateway = trading_agents.resolve_gateway_config(
             await get_engine_connection_config(self.db, EngineKindEnum.TRADINGAGENTS)
         )

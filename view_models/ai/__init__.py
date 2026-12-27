@@ -226,6 +226,9 @@ class ReviewBacktestReportViewModel(BaseViewModel):
             self.illegal_parameters("回测尚未完成，无法复盘")
             return
 
+        if not (task.result_series or {}).get("strategyClass"):
+            self.illegal_parameters("历史基线未执行策略，请重新回测后复盘")
+            return
         try:
             result = await trading_agents.review_backtest(
                 strategy_name=task.strategy_name,

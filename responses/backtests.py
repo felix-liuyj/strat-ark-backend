@@ -21,6 +21,7 @@ __all__ = (
 
 
 class BacktestTaskData(ApiResponseModel):
+    engine: str | None = Field(None, description="结果来源：freqtrade 或历史 baseline")
     """回测任务摘要（任务列表行）。"""
 
     id: int = Field(..., description="任务 ID")

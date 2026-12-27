@@ -16,6 +16,10 @@ class BacktestCreateForm(ApiFormModel):
     timeframe: str = Body("1h", embed=True, description="周期，如 1h / 15m / 4h / 1d")
     startDate: str = Body(..., embed=True, description="回测开始日期")
     endDate: str = Body(..., embed=True, description="回测结束日期")
-    initialBalance: float = Body(10000.0, embed=True, description="初始资金（USDT）")
-    feeRate: float = Body(0.0004, embed=True, description="手续费率（小数，0.0004 = 0.04%）")
-    slippageRate: float = Body(0.0005, embed=True, description="滑点率（小数，0.0005 = 0.05%）")
+    initialBalance: float = Body(10000.0, embed=True, gt=0, allow_inf_nan=False, description="初始资金（USDT）")
+    feeRate: float = Body(
+        0.0004, embed=True, ge=0, lt=1, allow_inf_nan=False, description="手续费率（小数，0.0004 = 0.04%）"
+    )
+    slippageRate: float = Body(
+        0.0005, embed=True, ge=0, lt=1, allow_inf_nan=False, description="滑点率（小数，0.0005 = 0.05%）"
+    )

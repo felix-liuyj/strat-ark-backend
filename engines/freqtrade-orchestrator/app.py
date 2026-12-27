@@ -10,14 +10,19 @@ freqtrade 实例容器（一个 bot 一个容器）。设计要点：
 - ORCHESTRATOR_TOKEN 未配置直接拒绝启动（无匿名访问）。
 """
 
+import json
 import os
 import secrets
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Literal
 
 import docker
-from docker.errors import APIError, NotFound
+from docker.errors import APIError, DockerException, NotFound
 from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from requests.exceptions import RequestException
 
 ORCHESTRATOR_TOKEN = os.environ.get("ORCHESTRATOR_TOKEN", "")
 INSTANCE_IMAGE_DEFAULT = os.environ.get("INSTANCE_IMAGE", "freqtradeorg/freqtrade:stable")
@@ -184,3 +189,45 @@ def remove_instance(ref: str) -> dict:
     container = _get_container(ref)
     container.remove()
     return {"ok": True}
+
+
+class BacktestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    strategy: Literal["TrendEmaRsiV1", "MeanReversionBB", "DonchianBreakout", "RiskGuardOverlay", "SampleStrategy"]
+    timeframe: Literal["5m", "15m", "1h", "4h", "1d"]
+    symbol: str = Field(pattern=r"^[A-Z0-9]{1,30}/USDT$")
+    start: date
+    end: date
+    balance: float = Field(gt=0)
+    cost: float = Field(ge=0, lt=1)
+
+
+@app.post("/backtests", dependencies=[Depends(require_token)])
+def backtest(payload: BacktestRequest) -> dict:
+    """只运行受信任的预置策略，不挂载任何交易实例目录。"""
+    if payload.start.year < 2002 or payload.end < payload.start or payload.end >= datetime.now(UTC).date():
+        raise HTTPException(422, "日期范围无效")
+    runner = Path(__file__).with_name("backtest_runner.py").read_text(encoding="utf-8")
+    container = None
+    try:
+        container = _client().containers.run(
+            image=INSTANCE_IMAGE_DEFAULT, entrypoint=["python", "-c", runner], command=[payload.model_dump_json()],
+            environment={
+                "FREQTRADE__DRY_RUN": "true", "FREQTRADE__API_SERVER__ENABLED": "false",
+                "FREQTRADE__DB_URL": "sqlite:////tmp/backtest.sqlite", "FREQTRADE__TIMEFRAME": payload.timeframe,
+                "FREQTRADE__LOGFILE": "/tmp/backtest.log", "FREQTRADE__USER_DATA_DIR": "/tmp/user_data",
+                "FREQTRADE__EXCHANGE__PAIR_WHITELIST": json.dumps([payload.symbol]),
+                "FREQTRADE__STRATEGY_PATH": "/freqtrade/seed/strategies",
+            },
+            volumes={USERDATA_VOLUME: {"bind": "/freqtrade/seed", "mode": "ro"}},
+            tmpfs={"/tmp": "size=768m"}, detach=True, read_only=True, user="1000:1000",
+            security_opt=["no-new-privileges:true"], cap_drop=["ALL"], mem_limit="2g", pids_limit=200,
+        )
+        if container.wait(timeout=210)["StatusCode"] != 0:
+            raise HTTPException(502, "行情下载或策略回测失败")
+        return json.loads(container.logs(stdout=True, stderr=False))
+    except (DockerException, RequestException, ValueError) as exc:
+        raise HTTPException(502, "回测引擎未返回完整结果") from exc
+    finally:
+        if container is not None:
+            container.remove(force=True)

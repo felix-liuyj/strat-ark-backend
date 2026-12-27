@@ -31,6 +31,7 @@ class StrategyListItemResponseData(ApiResponseModel):
     statusLabel: str = Field(..., description="状态展示 i18n key")
     backtestReturn: str = Field(..., description="回测收益文案")
     maxDrawdown: str = Field(..., description="最大回撤文案")
+    runnable: bool = Field(False, description="是否有已审核的引擎策略")
     isBuiltin: bool = Field(..., description="是否平台内置策略")
 
 
