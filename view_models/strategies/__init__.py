@@ -17,6 +17,7 @@ from forms.strategy import StrategyCreateForm, StrategyImportForm, StrategyUpdat
 from libs.auth.permissions import PermissionChecker
 from libs.integrations.strategy_templates import PARAMS, TEMPLATES, template_source
 from libs.notification_events import notify
+from libs.usage import require_capacity
 from models.backtests import BacktestStatusEnum, BacktestTask
 from models.strategy import (
     Strategy,
@@ -25,6 +26,7 @@ from models.strategy import (
     StrategyTypeEnum,
     StrategyVersion,
 )
+from models.subscription import UsageMetricEnum
 from responses.strategy import (
     StrategyBacktestSubmitResponseData,
     StrategyDetailResponseData,
@@ -269,6 +271,7 @@ class CreateStrategyViewModel(_AuthedStrategyViewModel):
         params = self.form.params if self.form.params is not None else PARAMS.get(template, [])
         if params != PARAMS.get(template):
             template = ""
+        await require_capacity(self.db, int(self.checker.user_id), UsageMetricEnum.STRATEGIES)
         strategy = Strategy(
             user_id=int(self.checker.user_id),
             name=name,
@@ -326,6 +329,7 @@ class ImportStrategyViewModel(_AuthedStrategyViewModel):
         if self.form.sourceCode.strip() != template_source(template):
             template = ""
         params = PARAMS.get(template, [])
+        await require_capacity(self.db, int(self.checker.user_id), UsageMetricEnum.STRATEGIES)
         strategy = Strategy(
             user_id=int(self.checker.user_id),
             name=name,

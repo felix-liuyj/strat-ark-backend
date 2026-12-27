@@ -29,6 +29,7 @@ from libs.integrations import freqtrade as freqtrade_service
 from libs.integrations.freqtrade import FreqtradeUnavailableError
 from libs.notification_events import notify
 from libs.totp import consume_code
+from libs.usage import require_capacity
 from models.account import PlanEnum
 from models.ai import AgentReport, AgentReportTypeEnum
 from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum, AuditLog, AuditStatusEnum
@@ -40,6 +41,7 @@ from models.risk import RiskEvent, RiskEventLevelEnum
 from models.settings import SystemConfig, SystemConfigGroupEnum
 from models.signals import Signal, SignalStatusEnum
 from models.strategy import Strategy
+from models.subscription import UsageMetricEnum
 from models.user import User
 from responses.bot import (
     BotAiSummaryResponseData,
@@ -410,6 +412,7 @@ class CreateBotViewModel(_AuthedBotViewModel):
             return
 
         # 归属校验：交易所账户与策略必须属于当前用户（策略允许内置）。
+        await require_capacity(self.db, user_id, UsageMetricEnum.BOTS)
         exchange = await self.db.get(ExchangeAccount, self.form.exchangeAccountId, with_for_update=True)
         if exchange is None or exchange.user_id != user_id:
             self.illegal_parameters("交易所账户无效")

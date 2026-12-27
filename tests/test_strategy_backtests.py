@@ -18,6 +18,7 @@ from libs.integrations import backtest_engine as engine
 from libs.integrations.strategy_templates import PARAMS, template_source
 from models.backtests import BacktestTask
 from models.strategy import Strategy
+from models.subscription import Plan
 from models.user import User
 from view_models.backtests import _build_task_summary, _dates, execute_backtest
 from view_models.strategies import _build_list_item, _curve, _latest
@@ -119,6 +120,7 @@ class BacktestTests(unittest.IsolatedAsyncioTestCase):
         self.db.add = session.add
         for name in ("scalar", "scalars", "get", "refresh", "commit"):
             setattr(self.db, name, AsyncMock(side_effect=getattr(session, name)))
+        session.add(Plan(code="free", limit_backtests=10, limit_ai_analysis=20))
         session.add(User(id=1, email="one@example.invalid", hashed_password=""))
         session.add(
             Strategy(
@@ -147,6 +149,13 @@ class BacktestTests(unittest.IsolatedAsyncioTestCase):
                 ),
             )
         )
+
+    async def test_no_engine_call_when_monthly_quota_is_exhausted(self) -> None:
+        self.session.scalar(select(Plan)).limit_backtests = 0
+        self.session.commit()
+        with self.assertRaisesRegex(AppServiceException, "额度"):
+            await execute_backtest(self.db, 1, form())
+        self.post.assert_not_awaited()
 
     async def test_persist_and_isolate(self) -> None:
         row = await execute_backtest(self.db, 1, form())

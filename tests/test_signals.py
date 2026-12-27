@@ -15,6 +15,8 @@ from libs.auth.permissions import PermissionChecker
 from libs.ctrl.db.sqlalchemy import Base
 from libs.integrations.trading_agents import SignalReviewResult
 from models.signals import Signal
+from models.subscription import Plan
+from models.user import User
 from view_models.ai import ReviewSignalViewModel
 from view_models.signals import (
     ApproveSignalViewModel,
@@ -40,6 +42,8 @@ class SignalTests(unittest.IsolatedAsyncioTestCase):
         self.checker = MagicMock(spec=PermissionChecker)
         self.checker.user_id = 1
         self.signal = Signal(user_id=1, symbol="BTC/USDT", direction="long", confidence=0.7, entry_price=12)
+        session.add(User(id=1, email="signal@example.invalid", hashed_password=""))
+        session.add(Plan(code="free", limit_ai_analysis=1))
         session.add(self.signal)
         session.commit()
         self.args = self.request, self.db, self.signal.id, self.checker

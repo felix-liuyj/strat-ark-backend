@@ -8,7 +8,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from fastapi import Request
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from configs import get_settings
@@ -17,12 +17,9 @@ from libs.auth.permissions import PermissionChecker
 from libs.integrations import billing
 from libs.logger import logger
 from libs.sso import AUTH_INVALID_MESSAGE
+from libs.usage import actual_usage, metric_limit
 from models.account import PlanEnum, UserTypeEnum
-from models.ai import AgentReport
 from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum
-from models.backtests import BacktestTask
-from models.bot import Bot
-from models.strategy import Strategy
 from models.subscription import (
     BillingCycleEnum,
     Invoice,
@@ -76,16 +73,6 @@ def _iso_or_none(value: datetime | None) -> str | None:
     return value.isoformat() if value else None
 
 
-def _metric_limit(plan: Plan, metric: UsageMetricEnum) -> int:
-    mapping = {
-        UsageMetricEnum.BOTS: plan.limit_bots,
-        UsageMetricEnum.STRATEGIES: plan.limit_strategies,
-        UsageMetricEnum.AI_ANALYSIS: plan.limit_ai_analysis,
-        UsageMetricEnum.BACKTESTS: plan.limit_backtests,
-    }
-    return mapping[metric]
-
-
 def _build_plan_response(plan: Plan) -> PlanResponseData:
     # 注意：Stripe 产品 / 价格 ID 属于内部对接信息，不随响应外泄（/plans 公开可读）。
     return PlanResponseData(
@@ -123,24 +110,6 @@ def _build_current_subscription(
 
 async def _get_plan(db: AsyncSession, code: PlanEnum) -> Plan | None:
     return await db.scalar(select(Plan).where(Plan.code == code))
-
-
-async def _count_rows(db: AsyncSession, model: object, *where: object) -> int:
-    return int(await db.scalar(select(func.count()).select_from(model).where(*where)) or 0)
-
-
-async def _load_actual_usage(db: AsyncSession, user_id: int) -> dict[UsageMetricEnum, int]:
-    month_start = datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-    return {
-        UsageMetricEnum.BOTS: await _count_rows(db, Bot, Bot.user_id == user_id),
-        UsageMetricEnum.STRATEGIES: await _count_rows(db, Strategy, Strategy.user_id == user_id),
-        UsageMetricEnum.AI_ANALYSIS: await _count_rows(
-            db, AgentReport, AgentReport.user_id == user_id, AgentReport.created_at >= month_start
-        ),
-        UsageMetricEnum.BACKTESTS: await _count_rows(
-            db, BacktestTask, BacktestTask.user_id == user_id, BacktestTask.created_at >= month_start
-        ),
-    }
 
 
 def _subscription_unit_price(plan: Plan, cycle: BillingCycleEnum) -> float:
@@ -340,13 +309,14 @@ class ListUsageViewModel(BaseViewModel):
             self.not_found("套餐不存在")
             return
 
-        counters = await _load_actual_usage(self.db, user.id)
-        bars = [self._build_bar(plan, metric, counters.get(metric, 0)) for metric in UsageMetricEnum]
+        bars = [
+            self._build_bar(plan, metric, await actual_usage(self.db, user.id, metric)) for metric in UsageMetricEnum
+        ]
         self.operating_successfully(bars)
 
     @staticmethod
     def _build_bar(plan: Plan, metric: UsageMetricEnum, used: int) -> UsageBarResponseData:
-        limit = _metric_limit(plan, metric)
+        limit = metric_limit(plan, metric)
         if limit < 0:
             value = "subscription.usageValue.unlimited"
             width = "100%"

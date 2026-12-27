@@ -14,10 +14,11 @@ from libs.handler.exceptions import AppServiceException
 from libs.integrations import backtest_engine, trading_agents
 from libs.integrations.freqtrade import resolve_orchestrator_config
 from libs.notification_events import notify
+from libs.usage import require_capacity
 from models.backtests import BacktestStatusEnum, BacktestTask
 from models.engine import EngineKindEnum, get_engine_connection_config
 from models.strategy import Strategy
-from models.user import User
+from models.subscription import UsageMetricEnum
 from responses.backtests import (
     AgentOpinionData,
     BacktestAiReviewData,
@@ -165,7 +166,7 @@ async def _strategy(db: AsyncSession, user_id: int, form: BacktestCreateForm) ->
 
 async def _reserve_task(db: AsyncSession, task: BacktestTask) -> None:
     # 序列化同一账号的受理阶段，运行时释放事务和连接。
-    await db.get(User, task.user_id, with_for_update=True)
+    await require_capacity(db, task.user_id, UsageMetricEnum.BACKTESTS)
     active = await db.scalars(
         select(BacktestTask)
         .where(
@@ -373,6 +374,7 @@ class ReviewBacktestViewModel(BaseViewModel):
         if not (task.result_series or {}).get("strategyClass"):
             self.illegal_parameters("历史基线未执行策略，请重新回测后复盘")
             return
+        await require_capacity(self.db, int(self.checker.user_id), UsageMetricEnum.AI_ANALYSIS)
         gateway = trading_agents.resolve_gateway_config(
             await get_engine_connection_config(self.db, EngineKindEnum.TRADINGAGENTS)
         )

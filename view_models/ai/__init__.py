@@ -14,10 +14,12 @@ from forms.ai import BacktestReviewForm, MarketAnalysisForm, SignalReviewForm
 from libs.auth.permissions import PermissionChecker
 from libs.integrations import trading_agents
 from libs.notification_events import notify
+from libs.usage import require_capacity
 from models.ai import AgentReport, AgentReportTypeEnum
 from models.backtests import BacktestStatusEnum, BacktestTask
 from models.engine import EngineKindEnum, get_engine_connection_config
 from models.signals import Signal, SignalStatusEnum
+from models.subscription import UsageMetricEnum
 from responses.ai import AgentOpinionData, AgentReportData, AgentReportSummaryData
 from view_models.common.base import BaseViewModel
 
@@ -114,6 +116,7 @@ class AnalyzeMarketViewModel(BaseViewModel):
             self.illegal_parameters("交易对不能为空")
             return
 
+        await require_capacity(self.db, int(self.checker.user_id), UsageMetricEnum.AI_ANALYSIS)
         try:
             result = await trading_agents.run_market_analysis(
                 symbol=symbol,
@@ -176,6 +179,7 @@ class ReviewSignalViewModel(BaseViewModel):
             self.operating_failed("信号不可复核或正在处理，请刷新查看最新状态")
             return
 
+        await require_capacity(self.db, int(self.checker.user_id), UsageMetricEnum.AI_ANALYSIS)
         try:
             result = await trading_agents.review_signal(
                 symbol=signal.symbol,
@@ -262,6 +266,7 @@ class ReviewBacktestReportViewModel(BaseViewModel):
         if not (task.result_series or {}).get("strategyClass"):
             self.illegal_parameters("历史基线未执行策略，请重新回测后复盘")
             return
+        await require_capacity(self.db, int(self.checker.user_id), UsageMetricEnum.AI_ANALYSIS)
         try:
             result = await trading_agents.review_backtest(
                 strategy_name=task.strategy_name,

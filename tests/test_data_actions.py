@@ -15,12 +15,14 @@ from sqlalchemy.orm import Session
 from libs.ctrl.db.sqlalchemy import Base
 from libs.equity_history import read_history, record_balance, reset_history
 from libs.handler.exceptions import AppServiceException
+from libs.usage import actual_usage, require_capacity
 from models.ai import AgentReport
 from models.backtests import BacktestTask
 from models.bot import Bot
 from models.exchange import ExchangeAccount
 from models.risk import RiskRule
 from models.strategy import Strategy, StrategyVersion
+from models.subscription import Plan, UsageMetricEnum
 from models.trade import Order, Trade
 from models.user import User
 from view_models.bots.cleanup import clear_configurations
@@ -56,6 +58,26 @@ class DataActionsTests(unittest.IsolatedAsyncioTestCase):
             self.session.add(BacktestTask(id=i, user_id=i, strategy_id=i, status="completed"))
         self.session.add(Strategy(id=3, is_builtin=True, strategy_type="trend"))
         self.session.commit()
+
+    async def test_usage_limits_match_owned_rows_and_calendar_month(self) -> None:
+        self.session.add(Plan(code="free", limit_bots=1, limit_strategies=-1, limit_ai_analysis=1, limit_backtests=0))
+        self.session.add(AgentReport(user_id=1, created_at=datetime(2001, 1, 1)))
+        self.session.add(AgentReport(user_id=2))
+        self.session.flush()
+        self.assertEqual(await actual_usage(self.db, 1, UsageMetricEnum.AI_ANALYSIS), 0)
+        await require_capacity(self.db, 1, UsageMetricEnum.AI_ANALYSIS)
+        await require_capacity(self.db, 1, UsageMetricEnum.STRATEGIES)
+        self.session.add(AgentReport(user_id=1))
+        self.session.flush()
+        for metric in [UsageMetricEnum.BOTS, UsageMetricEnum.BACKTESTS, UsageMetricEnum.AI_ANALYSIS]:
+            with self.subTest(metric=metric), self.assertRaisesRegex(AppServiceException, "额度"):
+                await require_capacity(self.db, 1, metric)
+        self.db.get_bind.return_value.dialect.name = "postgresql"
+        with (
+            patch.object(self.db, "scalar", return_value=False),
+            self.assertRaisesRegex(AppServiceException, "正在进行"),
+        ):
+            await require_capacity(self.db, 1, UsageMetricEnum.AI_ANALYSIS)
 
     async def test_balance_history_requires_all_accounts_and_separates_users(self) -> None:
         now = datetime.now(UTC)
