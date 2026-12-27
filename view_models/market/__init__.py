@@ -4,8 +4,11 @@
 返回空结果或不可用状态）；只读端点不强制登录，自选交易对读写数据库且需登录。
 """
 
+import asyncio
+import re
+
 from fastapi import Request
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from forms.market import WatchlistAddForm
@@ -13,6 +16,7 @@ from libs.auth.permissions import PermissionChecker
 from libs.integrations import market_data
 from libs.integrations.market_data import MarketTicker
 from models.market import MarketWatchlistItem
+from models.user import User
 from responses.market import (
     CandleResponseData,
     HeatmapCellResponseData,
@@ -21,9 +25,9 @@ from responses.market import (
     MarketTickerResponseData,
     OrderBookLevelResponseData,
     OrderBookResponseData,
-    TickerAiSnapshotResponseData,
     TopMoversResponseData,
     TradeTickResponseData,
+    WatchlistSymbolData,
 )
 from view_models.common.base import BaseViewModel
 
@@ -36,6 +40,7 @@ __all__ = (
     "MarketOverviewViewModel",
     "RemoveWatchlistViewModel",
     "TopMoversViewModel",
+    "WatchlistSymbolsViewModel",
 )
 
 
@@ -45,6 +50,8 @@ def _ticker_to_response(ticker: MarketTicker) -> MarketTickerResponseData:
         base=ticker.base,
         quote=ticker.quote,
         price=ticker.price,
+        high24h=ticker.high_24h,
+        low24h=ticker.low_24h,
         changePct=ticker.change_pct,
         volume=ticker.volume,
         signal=ticker.signal,
@@ -85,10 +92,15 @@ class ListTickersViewModel(BaseViewModel):
 
     async def before(self) -> None:
         await super().before()
-        tickers = await market_data.list_tickers(with_spark=True)
-        if self.market_type and self.market_type != "all":
-            tickers = [t for t in tickers if t.market_type == self.market_type]
-        self.operating_successfully([_ticker_to_response(t) for t in tickers])
+        markets = ["spot", "futures"] if self.market_type == "all" else [self.market_type or "spot"]
+        if not set(markets) <= {"spot", "futures"}:
+            self.illegal_parameters("请选择现货或合约")
+            return
+        groups = await asyncio.gather(*(market_data.list_tickers(True, market) for market in markets))
+        if not all(groups):
+            self.operating_failed("行情暂不可用，请稍后刷新")
+            return
+        self.operating_successfully([_ticker_to_response(t) for group in groups for t in group])
 
 
 class TopMoversViewModel(BaseViewModel):
@@ -122,27 +134,28 @@ class ListHeatmapViewModel(BaseViewModel):
 
 
 class GetMarketDetailViewModel(BaseViewModel):
-    """单币种详情（行情 + K 线 + 订单簿 + 成交流 + AI 快照）。只读，不强制登录。"""
+    """单币种详情（行情 + K 线 + 订单簿 + 成交流）。只读，不强制登录。"""
 
-    def __init__(self, request: Request, symbol: str, timeframe: str = "1h") -> None:
+    def __init__(self, request: Request, symbol: str, timeframe: str = "1h", market_type: str = "spot") -> None:
         super().__init__(request=request)
         self.symbol = symbol
         self.timeframe = timeframe
+        self.market_type = market_type
 
     async def before(self) -> None:
         await super().before()
         if self.timeframe not in market_data.VALID_CANDLE_INTERVALS:
             self.illegal_parameters("K 线周期不支持")
             return
-        detail = await market_data.get_ticker_detail(self.symbol)
-        if detail is None:
-            self.not_found("交易对不存在")
+        ticker, candles, order_book, tape = await asyncio.gather(
+            market_data.get_ticker(self.symbol, market_type=self.market_type),
+            market_data.build_candles(self.symbol, interval=self.timeframe, market_type=self.market_type),
+            market_data.get_order_book(self.symbol, market_type=self.market_type),
+            market_data.get_trade_tape(self.symbol, market_type=self.market_type),
+        )
+        if ticker is None:
+            self.operating_failed("暂时无法获取该交易对行情，请核对市场和交易对后重试")
             return
-        ticker, snapshot = detail
-        candles = await market_data.build_candles(self.symbol, interval=self.timeframe)
-        order_book = await market_data.get_order_book(self.symbol)
-        tape = await market_data.get_trade_tape(self.symbol)
-
         data = MarketDetailResponseData(
             ticker=_ticker_to_response(ticker),
             candles=[
@@ -160,21 +173,20 @@ class GetMarketDetailViewModel(BaseViewModel):
                 bidRatio=order_book.bid_ratio,
             ),
             tape=[TradeTickResponseData(price=t.price, amount=t.amount, ts=t.ts, isBuy=t.is_buy) for t in tape],
-            aiSnapshot=TickerAiSnapshotResponseData(
-                rating=snapshot.rating,
-                confidence=snapshot.confidence,
-                trend=snapshot.trend,
-                entryLow=snapshot.entry_low,
-                entryHigh=snapshot.entry_high,
-                stopLoss=snapshot.stop_loss,
-                takeProfit=snapshot.take_profit,
-                generatedAt=snapshot.generated_at,
-            ),
         )
         self.operating_successfully(data)
 
 
-class ListWatchlistViewModel(BaseViewModel):
+def _watch_key(symbol: str, market_type: str) -> str:
+    # 旧表唯一键为 (user_id, symbol)，U 本位合约使用带结算币的标准符号。
+    return f"{symbol}:USDT" if market_type == "futures" else symbol
+
+
+def _watch_symbol(item: MarketWatchlistItem) -> str:
+    return item.symbol.removesuffix(":USDT") if item.market_type == "futures" else item.symbol
+
+
+class _WatchlistViewModel(BaseViewModel):
     """用户自选行情（DB 自选 + service 实时行情）。需登录。"""
 
     def __init__(self, request: Request, db: AsyncSession, checker: PermissionChecker) -> None:
@@ -182,6 +194,8 @@ class ListWatchlistViewModel(BaseViewModel):
         self.db = db
         self.checker = checker
 
+
+class ListWatchlistViewModel(_WatchlistViewModel):
     async def before(self) -> None:
         await super().before()
         self.checker.require_auth()
@@ -192,12 +206,30 @@ class ListWatchlistViewModel(BaseViewModel):
                 .order_by(MarketWatchlistItem.id.asc())
             )
         ).all()
-        result: list[MarketTickerResponseData] = []
-        for item in items:
-            ticker = await market_data.get_ticker(item.symbol, with_spark=True)
-            if ticker is not None:
-                result.append(_ticker_to_response(ticker))
-        self.operating_successfully(result)
+        limit = asyncio.Semaphore(4)
+
+        async def fetch(item: MarketWatchlistItem) -> MarketTicker | None:
+            async with limit:
+                return await market_data.get_ticker(_watch_symbol(item), with_spark=True, market_type=item.market_type)
+
+        rows = await asyncio.gather(*(fetch(item) for item in items))
+        self.operating_successfully([_ticker_to_response(ticker) for ticker in rows if ticker is not None])
+
+
+class WatchlistSymbolsViewModel(_WatchlistViewModel):
+    """读取当前用户保存的交易对，不依赖外部行情接口。"""
+
+    async def before(self) -> None:
+        await super().before()
+        self.checker.require_auth()
+        rows = await self.db.scalars(
+            select(MarketWatchlistItem)
+            .where(MarketWatchlistItem.user_id == int(self.checker.user_id))
+            .order_by(MarketWatchlistItem.id)
+        )
+        self.operating_successfully(
+            [WatchlistSymbolData(symbol=_watch_symbol(item), marketType=item.market_type) for item in rows]
+        )
 
 
 class AddWatchlistViewModel(BaseViewModel):
@@ -213,21 +245,40 @@ class AddWatchlistViewModel(BaseViewModel):
         await super().before()
         self.checker.require_auth()
         symbol = self.form.symbol.strip().upper()
-        if await market_data.get_ticker(symbol) is None:
-            self.illegal_parameters("交易对不存在")
+        market = self.form.marketType
+        if not re.fullmatch(r"[A-Z0-9]{1,24}/[A-Z0-9]{1,7}", symbol) or (
+            market == "futures" and not symbol.endswith("/USDT")
+        ):
+            self.illegal_parameters("请核对市场和交易对")
             return
-
+        if await market_data.get_ticker(symbol, market_type=market) is None:
+            self.operating_failed("无法确认当前市场的交易对，请稍后重试")
+            return
         user_id = int(self.checker.user_id)
+        await self.db.get(User, user_id, with_for_update=True)
+        key = _watch_key(symbol, market)
         existing = await self.db.scalar(
             select(MarketWatchlistItem).where(
-                MarketWatchlistItem.user_id == user_id, MarketWatchlistItem.symbol == symbol
+                MarketWatchlistItem.user_id == user_id,
+                MarketWatchlistItem.symbol.in_((symbol, key)),
+                MarketWatchlistItem.market_type == market,
             )
         )
         if existing is not None:
             self.nothing_changed()
             return
-
-        item = MarketWatchlistItem(user_id=user_id, symbol=symbol, market_type=self.form.marketType)
+        if market == "spot":
+            legacy = await self.db.scalar(
+                select(MarketWatchlistItem).where(
+                    MarketWatchlistItem.user_id == user_id,
+                    MarketWatchlistItem.symbol == symbol,
+                    MarketWatchlistItem.market_type == "futures",
+                )
+            )
+            if legacy:
+                legacy.symbol = _watch_key(symbol, "futures")
+                await self.db.flush()
+        item = MarketWatchlistItem(user_id=user_id, symbol=key, market_type=market)
         self.db.add(item)
         await self.db.commit()
         self.operating_successfully()
@@ -236,25 +287,27 @@ class AddWatchlistViewModel(BaseViewModel):
 class RemoveWatchlistViewModel(BaseViewModel):
     """移除自选交易对。需登录。"""
 
-    def __init__(self, request: Request, db: AsyncSession, symbol: str, checker: PermissionChecker) -> None:
+    def __init__(
+        self, request: Request, db: AsyncSession, symbol: str, checker: PermissionChecker, market_type: str = "spot"
+    ) -> None:
         super().__init__(request=request)
         self.db = db
         self.symbol = symbol
+        self.market_type = market_type
         self.checker = checker
 
     async def before(self) -> None:
         await super().before()
         self.checker.require_auth()
         normalized = self.symbol.strip().upper()
-        item = await self.db.scalar(
-            select(MarketWatchlistItem).where(
-                MarketWatchlistItem.user_id == int(self.checker.user_id),
-                MarketWatchlistItem.symbol == normalized,
+        user_id = int(self.checker.user_id)
+        await self.db.get(User, user_id, with_for_update=True)
+        await self.db.execute(
+            delete(MarketWatchlistItem).where(
+                MarketWatchlistItem.user_id == user_id,
+                MarketWatchlistItem.market_type == self.market_type,
+                MarketWatchlistItem.symbol.in_((normalized, _watch_key(normalized, self.market_type))),
             )
         )
-        if item is None:
-            self.not_found("自选交易对不存在")
-            return
-        await self.db.delete(item)
         await self.db.commit()
         self.operating_successfully()

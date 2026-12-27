@@ -1,6 +1,6 @@
 """交易所行情数据集成。
 
-默认对接公共行情 REST（Binance 现货 ticker / K 线 / 订单簿 / 成交流，无需密钥；
+默认对接公共行情 REST（Binance 现货与 U 本位合约 ticker / K 线 / 订单簿 / 成交流，无需密钥；
 市场总览取 CoinGecko global + alternative.me 恐惧贪婪指数）。所有外呼经 httpx 异步；
 任一请求失败时返回空集合或不可用字段，不再回退演示行情。
 REST base 可经 ``MARKET_DATA_REST_URL`` 覆盖（指向自建代理 / 镜像）。ViewModel 只调用
@@ -10,7 +10,7 @@ REST base 可经 ``MARKET_DATA_REST_URL`` 覆盖（指向自建代理 / 镜像�
 from __future__ import annotations
 
 import asyncio
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -25,7 +25,6 @@ __all__ = (
     "MarketTicker",
     "OrderBookLevel",
     "OrderBookSnapshot",
-    "TickerAiSnapshot",
     "TradeTick",
     "build_candles",
     "build_spark",
@@ -34,7 +33,6 @@ __all__ = (
     "get_market_overview",
     "get_order_book",
     "get_ticker",
-    "get_ticker_detail",
     "get_top_movers",
     "get_trade_tape",
     "list_tickers",
@@ -93,6 +91,8 @@ class MarketTicker:
         signal_tone: str,
         market_type: str,
         spark: list[float] | None = None,
+        high_24h: float | None = None,
+        low_24h: float | None = None,
     ) -> None:
         self.symbol = symbol
         self.base = base
@@ -103,6 +103,8 @@ class MarketTicker:
         self.signal = signal
         self.signal_tone = signal_tone
         self.market_type = market_type
+        self.high_24h = high_24h
+        self.low_24h = low_24h
         # 7D 日线收盘走势（仅列表/自选场景按需填充，避免无谓外呼）。
         self.spark: list[float] = spark or []
 
@@ -154,30 +156,6 @@ class TradeTick:
         self.is_buy = is_buy
 
 
-class TickerAiSnapshot:
-    """单交易对 AI 快照（详情页右侧卡，技术位由真实价格 + 近端波动派生）。"""
-
-    def __init__(
-        self,
-        rating: str,
-        confidence: int,
-        trend: str,
-        entry_low: float,
-        entry_high: float,
-        stop_loss: float,
-        take_profit: list[float],
-        generated_at: str,
-    ) -> None:
-        self.rating = rating
-        self.confidence = confidence
-        self.trend = trend
-        self.entry_low = entry_low
-        self.entry_high = entry_high
-        self.stop_loss = stop_loss
-        self.take_profit = take_profit
-        self.generated_at = generated_at
-
-
 class MarketOverview:
     """市场总览 KPI（总市值 / 成交额 / 占比 / 情绪）。"""
 
@@ -221,15 +199,13 @@ def _split_symbol(symbol: str) -> tuple[str, str]:
     return symbol.upper(), "USDT"
 
 
-def _signal_for(change_pct: float) -> tuple[str, str]:
-    """由 24h 涨跌幅派生展示信号标签 + 配色（轻量启发式，非投研结论）。"""
-    if change_pct >= 5:
-        return "Long", "run"
-    if change_pct >= 1:
-        return "Watch", "warn"
-    if change_pct <= -5:
-        return "Avoid", "live"
-    return "Neutral", "neutral"
+def _market_url(market_type: str, endpoint: str) -> str:
+    if market_type == "futures":
+        base = get_settings().MARKET_FUTURES_REST_URL.rstrip("/")
+        return f"{base}/fapi/v1/{endpoint}"
+    if market_type != "spot":
+        raise ValueError("不支持的市场")
+    return f"{_rest_base()}/api/v3/{endpoint}"
 
 
 def _fmt_usd_compact(value: float) -> str:
@@ -249,57 +225,68 @@ async def _get_json(url: str, params: dict[str, Any] | None = None) -> Any:
 # ============================ 真实实现 ============================
 
 
-def _ticker_from_binance(symbol: str, base: str, quote: str, row: dict[str, Any]) -> MarketTicker:
-    price = float(row.get("lastPrice", 0) or 0)
-    pct = float(row.get("priceChangePercent", 0) or 0)
-    vol = float(row.get("quoteVolume", 0) or 0)
-    signal, tone = _signal_for(pct)
-    return MarketTicker(symbol, base, quote, price, pct, vol, signal, tone, "spot")
+def _ticker_from_binance(
+    symbol: str, base: str, quote: str, row: dict[str, Any], market_type: str = "spot"
+) -> MarketTicker:
+    return MarketTicker(
+        symbol,
+        base,
+        quote,
+        float(row["lastPrice"]),
+        float(row["priceChangePercent"]),
+        float(row["quoteVolume"]),
+        "",
+        "neutral",
+        market_type,
+        high_24h=float(row["highPrice"]),
+        low_24h=float(row["lowPrice"]),
+    )
 
 
 async def _attach_sparks(tickers: list[MarketTicker]) -> None:
     """并发为一组 ticker 填充 7D 走势。"""
-    sparks = await asyncio.gather(*(build_spark(t.symbol) for t in tickers))
+    sparks = await asyncio.gather(*(build_spark(t.symbol, market_type=t.market_type) for t in tickers))
     for ticker, spark in zip(tickers, sparks, strict=True):
         ticker.spark = spark
 
 
-async def list_tickers(with_spark: bool = False) -> list[MarketTicker]:
+async def list_tickers(with_spark: bool = False, market_type: str = "spot") -> list[MarketTicker]:
     """自选行情全表（Binance 24h ticker）。``with_spark`` 时附带 7D 走势。"""
     symbols = [_exchange_symbol(sym) for sym, _, _ in _UNIVERSE]
     try:
         import json
 
-        rows = await _get_json(f"{_rest_base()}/api/v3/ticker/24hr", {"symbols": json.dumps(symbols)})
+        params = {"symbols": json.dumps(symbols)} if market_type == "spot" else None
+        rows = await _get_json(_market_url(market_type, "ticker/24hr"), params)
         by_symbol = {str(r.get("symbol")): r for r in rows} if isinstance(rows, list) else {}
         tickers = [
-            _ticker_from_binance(sym, base, quote, row)
+            _ticker_from_binance(sym, base, quote, row, market_type)
             for sym, base, quote in _UNIVERSE
             if (row := by_symbol.get(_exchange_symbol(sym))) is not None
         ]
     except Exception as exc:
-        logger.warning(f"market_data.list_tickers failed: {exc}")
+        logger.warning(f"market_data.list_tickers failed: {type(exc).__name__}")
         tickers = []
     if with_spark:
         await _attach_sparks(tickers)
     return tickers
 
 
-async def get_ticker(symbol: str, with_spark: bool = False) -> MarketTicker | None:
+async def get_ticker(symbol: str, with_spark: bool = False, market_type: str = "spot") -> MarketTicker | None:
     """按交易对返回单条行情（Binance）。``with_spark`` 时附带 7D 走势。"""
     base, quote = _split_symbol(symbol)
     canonical = f"{base}/{quote}"
     try:
-        row = await _get_json(f"{_rest_base()}/api/v3/ticker/24hr", {"symbol": _exchange_symbol(symbol)})
+        row = await _get_json(_market_url(market_type, "ticker/24hr"), {"symbol": _exchange_symbol(symbol)})
         if isinstance(row, dict) and row.get("lastPrice") is not None:
-            ticker = _ticker_from_binance(canonical, base, quote, row)
+            ticker = _ticker_from_binance(canonical, base, quote, row, market_type)
         else:
             ticker = None
     except Exception as exc:
-        logger.warning(f"market_data.get_ticker failed: {exc}")
+        logger.warning(f"market_data.get_ticker failed: {type(exc).__name__}")
         ticker = None
     if ticker is not None and with_spark:
-        ticker.spark = await build_spark(canonical)
+        ticker.spark = await build_spark(canonical, market_type=market_type)
     return ticker
 
 
@@ -311,12 +298,12 @@ def _normalize_interval(interval: str) -> str:
     return interval if interval in _INTERVAL_STEP else "1h"
 
 
-async def build_candles(symbol: str, count: int = 44, interval: str = "1h") -> list[Candle]:
+async def build_candles(symbol: str, count: int = 44, interval: str = "1h", market_type: str = "spot") -> list[Candle]:
     """K 线序列（Binance klines，周期见 ``VALID_CANDLE_INTERVALS``）。"""
     interval = _normalize_interval(interval)
     try:
         rows = await _get_json(
-            f"{_rest_base()}/api/v3/klines",
+            _market_url(market_type, "klines"),
             {"symbol": _exchange_symbol(symbol), "interval": interval, "limit": count},
         )
         if not isinstance(rows, list) or not rows:
@@ -333,30 +320,34 @@ async def build_candles(symbol: str, count: int = 44, interval: str = "1h") -> l
             for k in rows
         ]
     except Exception as exc:
-        logger.warning(f"market_data.build_candles failed: {exc}")
+        logger.warning(f"market_data.build_candles failed: {type(exc).__name__}")
         return []
 
 
-async def build_spark(symbol: str, points: int = _SPARK_POINTS) -> list[float]:
+async def build_spark(symbol: str, points: int = _SPARK_POINTS, market_type: str = "spot") -> list[float]:
     """7D 走势序列（Binance 日线收盘价）。"""
     try:
         rows = await _get_json(
-            f"{_rest_base()}/api/v3/klines",
+            _market_url(market_type, "klines"),
             {"symbol": _exchange_symbol(symbol), "interval": "1d", "limit": points},
         )
         if not isinstance(rows, list) or not rows:
             return []
-        return [round(float(k[4]), 4) for k in rows]
+        return [float(k[4]) for k in rows]
     except Exception as exc:
-        logger.warning(f"market_data.build_spark failed: {exc}")
+        logger.warning(f"market_data.build_spark failed: {type(exc).__name__}")
         return []
 
 
-async def get_order_book(symbol: str, depth: int = 9) -> OrderBookSnapshot:
+async def get_order_book(symbol: str, depth: int = 9, market_type: str = "spot") -> OrderBookSnapshot:
     """订单簿快照（Binance depth）。"""
     try:
         data = await _get_json(
-            f"{_rest_base()}/api/v3/depth", {"symbol": _exchange_symbol(symbol), "limit": max(depth, 5)}
+            _market_url(market_type, "depth"),
+            {
+                "symbol": _exchange_symbol(symbol),
+                "limit": next(n for n in (5, 10, 20, 50, 100, 500, 1000) if n >= depth),
+            },
         )
         raw_asks = data.get("asks", [])[:depth]
         raw_bids = data.get("bids", [])[:depth]
@@ -382,30 +373,28 @@ async def get_order_book(symbol: str, depth: int = 9) -> OrderBookSnapshot:
         bid_ratio = round(bid_vol / (bid_vol + ask_vol), 2) if (bid_vol + ask_vol) else 0.5
         return OrderBookSnapshot(asks=asks, bids=bids, mid_price=mid, bid_ratio=bid_ratio)
     except Exception as exc:
-        logger.warning(f"market_data.get_order_book failed: {exc}")
+        logger.warning(f"market_data.get_order_book failed: {type(exc).__name__}")
         return OrderBookSnapshot(asks=[], bids=[], mid_price=0, bid_ratio=0)
 
 
-async def get_trade_tape(symbol: str, count: int = 12) -> list[TradeTick]:
+async def get_trade_tape(symbol: str, count: int = 12, market_type: str = "spot") -> list[TradeTick]:
     """成交流（Binance recent trades）。"""
     try:
-        rows = await _get_json(
-            f"{_rest_base()}/api/v3/trades", {"symbol": _exchange_symbol(symbol), "limit": count}
-        )
+        rows = await _get_json(_market_url(market_type, "trades"), {"symbol": _exchange_symbol(symbol), "limit": count})
         if not isinstance(rows, list) or not rows:
             return []
         # isBuyerMaker=True 表示卖方主动成交，主动买入为其取反。
         return [
             TradeTick(
                 price=float(r["price"]),
-                amount=round(float(r["qty"]), 3),
+                amount=float(r["qty"]),
                 ts=int(int(r["time"]) // 1000),
                 is_buy=not bool(r.get("isBuyerMaker")),
             )
             for r in rows
         ]
     except Exception as exc:
-        logger.warning(f"market_data.get_trade_tape failed: {exc}")
+        logger.warning(f"market_data.get_trade_tape failed: {type(exc).__name__}")
         return []
 
 
@@ -447,7 +436,7 @@ async def get_market_overview() -> MarketOverview:
         total_market_cap_change_pct = round(cap_change, 2)
         btc_dominance = round(btc_dom, 1)
     except Exception as exc:
-        logger.warning(f"market_data.get_market_overview global failed: {exc}")
+        logger.warning(f"market_data.get_market_overview global failed: {type(exc).__name__}")
         total_market_cap = ""
         volume_24h = ""
         total_market_cap_change_pct = 0.0
@@ -460,7 +449,7 @@ async def get_market_overview() -> MarketOverview:
         fear_greed = int(fng["value"])
         fear_greed_label = _fng_label(str(fng.get("value_classification", "")))
     except Exception as exc:
-        logger.warning(f"market_data.get_market_overview fng failed: {exc}")
+        logger.warning(f"market_data.get_market_overview fng failed: {type(exc).__name__}")
 
     return MarketOverview(
         total_market_cap=total_market_cap,
@@ -472,29 +461,3 @@ async def get_market_overview() -> MarketOverview:
         fear_greed=fear_greed,
         fear_greed_label=fear_greed_label,
     )
-
-
-async def get_ticker_detail(symbol: str) -> tuple[MarketTicker, TickerAiSnapshot] | None:
-    """单交易对详情（真实行情 + 由真实价格/近端 K 线派生的技术快照）。"""
-    ticker = await get_ticker(symbol)
-    if ticker is None:
-        return None
-    candles = await build_candles(symbol, count=24)
-    if candles:
-        highs = max(c.high for c in candles)
-        lows = min(c.low for c in candles)
-        trend_up = candles[-1].close >= candles[0].close
-    else:
-        highs, lows, trend_up = ticker.price * 1.05, ticker.price * 0.95, ticker.change_pct >= 0
-    snapshot = TickerAiSnapshot(
-        rating="Long" if trend_up else "Watch",
-        confidence=68 if trend_up else 55,
-        trend="Trend Up" if trend_up else "Range",
-        entry_low=round(lows + (ticker.price - lows) * 0.3, 4),
-        entry_high=round(ticker.price * 1.003, 4),
-        stop_loss=round(lows * 0.997, 4),
-        take_profit=[round(highs, 4), round(highs * 1.02, 4)],
-        # ISO 时间戳，由前端按本地时区格式化展示。
-        generated_at=datetime.now(UTC).isoformat(),
-    )
-    return ticker, snapshot

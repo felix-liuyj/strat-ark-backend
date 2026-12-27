@@ -19,7 +19,13 @@ __all__ = (
     "TickerAiSnapshotResponseData",
     "TopMoversResponseData",
     "TradeTickResponseData",
+    "WatchlistSymbolData",
 )
+
+
+class WatchlistSymbolData(ApiResponseModel):
+    symbol: str = Field(..., description="交易对")
+    marketType: str = Field(..., description="现货或合约")
 
 
 class MarketTickerResponseData(ApiResponseModel):
@@ -27,9 +33,11 @@ class MarketTickerResponseData(ApiResponseModel):
     base: str = Field(..., description="基础币")
     quote: str = Field(..., description="计价币")
     price: float = Field(..., description="最新价")
+    high24h: float | None = Field(None, description="24 小时最高价")
+    low24h: float | None = Field(None, description="24 小时最低价")
     changePct: float = Field(..., description="24h 涨跌幅 %")
     volume: float = Field(..., description="24h 成交额")
-    signal: str = Field(..., description="AI 信号标签")
+    signal: str = Field(..., description="保留旧版字段，公共行情不含个人研报")
     signalTone: str = Field(..., description="信号配色：run / warn / neutral / live")
     marketType: str = Field(..., description="现货 spot / 合约 futures")
     spark: list[float] = Field(default_factory=list, description="7D 日线收盘走势（行情列表/自选填充，其余场景为空）")
@@ -101,4 +109,4 @@ class MarketDetailResponseData(ApiResponseModel):
     candles: list[CandleResponseData] = Field(..., description="K 线序列")
     orderBook: OrderBookResponseData = Field(..., description="订单簿快照")
     tape: list[TradeTickResponseData] = Field(..., description="成交流")
-    aiSnapshot: TickerAiSnapshotResponseData = Field(..., description="AI 快照")
+    aiSnapshot: TickerAiSnapshotResponseData | None = Field(None, description="旧版字段，研报从本人历史读取")

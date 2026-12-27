@@ -14,5 +14,5 @@ __all__ = ("WatchlistAddForm",)
 class WatchlistAddForm(ApiFormModel):
     """新增自选交易对。"""
 
-    symbol: str = Body(..., embed=True, description="交易对，如 BTC/USDT")
-    marketType: str = Body("spot", embed=True, description="现货 spot / 合约 futures")
+    symbol: str = Body(..., embed=True, max_length=32, description="交易对，如 BTC/USDT")
+    marketType: str = Body("spot", embed=True, pattern="^(spot|futures)$", description="现货 spot / 合约 futures")

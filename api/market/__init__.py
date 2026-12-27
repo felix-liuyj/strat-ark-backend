@@ -17,6 +17,7 @@ from responses.market import (
     MarketOverviewResponseData,
     MarketTickerResponseData,
     TopMoversResponseData,
+    WatchlistSymbolData,
 )
 from view_models.market import (
     AddWatchlistViewModel,
@@ -27,6 +28,7 @@ from view_models.market import (
     MarketOverviewViewModel,
     RemoveWatchlistViewModel,
     TopMoversViewModel,
+    WatchlistSymbolsViewModel,
 )
 
 __all__ = ("router",)
@@ -99,6 +101,21 @@ async def list_watchlist(
     return await create_response(ListWatchlistViewModel, request, db, checker=checker)
 
 
+@router.get(
+    "/market/watchlist/symbols",
+    response_model=BaseResponseModel[list[WatchlistSymbolData]],
+    summary="自选交易对",
+    description="获取本人保存的市场和交易对，包括行情暂不可用的交易对。",
+    tags=["StratArk/行情"],
+)
+async def watchlist_symbols(
+    request: Request,
+    checker: PermissionChecker = Depends(get_permission_checker),
+    db: AsyncSession = Depends(get_db),
+) -> BaseResponseModel:
+    return await create_response(WatchlistSymbolsViewModel, request, db, checker=checker)
+
+
 @router.post(
     "/market/watchlist",
     response_model=BaseResponseModel[None],
@@ -125,23 +142,29 @@ async def add_watchlist(
 async def remove_watchlist(
     request: Request,
     symbol: str = Path(..., description="交易对，如 BTC/USDT"),
+    market_type: str = Query("spot", pattern="^(spot|futures)$", description="现货或合约"),
     checker: PermissionChecker = Depends(get_permission_checker),
     db: AsyncSession = Depends(get_db),
 ) -> BaseResponseModel:
-    return await create_response(RemoveWatchlistViewModel, request, db, symbol=symbol, checker=checker)
+    return await create_response(
+        RemoveWatchlistViewModel, request, db, symbol=symbol, checker=checker, market_type=market_type
+    )
 
 
 @router.get(
     "/market/tickers/{symbol:path}",
     response_model=BaseResponseModel[MarketDetailResponseData],
     summary="单币种详情",
-    description="返回单交易对的行情、K 线、订单簿、成交流与 AI 快照（symbol 含斜杠，如 BTC/USDT；"
-    "timeframe 支持 1m / 15m / 1h / 4h / 1d）。只读，无需登录。",
+    description="返回单交易对的行情、K 线、订单簿、成交流（symbol 含斜杠，如 BTC/USDT；"
+    "timeframe 支持 1m / 5m / 15m / 1h / 4h / 1d）。只读，无需登录。",
     tags=["StratArk/行情"],
 )
 async def get_market_detail(
     request: Request,
     symbol: str = Path(..., description="交易对，如 BTC/USDT"),
-    timeframe: str = Query("1h", description="K 线周期：1m / 15m / 1h / 4h / 1d"),
+    market_type: str = Query("spot", pattern="^(spot|futures)$", description="现货或合约"),
+    timeframe: str = Query("1h", description="K 线周期：1m / 5m / 15m / 1h / 4h / 1d"),
 ) -> BaseResponseModel:
-    return await create_response(GetMarketDetailViewModel, request, symbol=symbol, timeframe=timeframe)
+    return await create_response(
+        GetMarketDetailViewModel, request, symbol=symbol, timeframe=timeframe, market_type=market_type
+    )

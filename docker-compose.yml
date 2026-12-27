@@ -83,6 +83,7 @@ services:
       # AI 投研 LLM 网关不走 env：管理员在引擎管理页配置（落库为单一事实源）
       # 行情 / 交易所 REST 基址：默认 Binance 公共端点，可覆盖为自建代理
       MARKET_DATA_REST_URL: ${MARKET_DATA_REST_URL:-https://api.binance.com}
+      MARKET_FUTURES_REST_URL: ${MARKET_FUTURES_REST_URL:-https://fapi.binance.com}
       MARKET_DATA_WS_URL: ${MARKET_DATA_WS_URL:-}
       MARKET_DATA_API_KEY: ${MARKET_DATA_API_KEY:-}
       EXCHANGE_API_BASE: ${EXCHANGE_API_BASE:-https://api.binance.com}
