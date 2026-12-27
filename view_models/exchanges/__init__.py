@@ -332,7 +332,7 @@ class TestExchangeConnectionViewModel(_AuthedExchangeViewModel):
         if credentials is None:
             self.operating_failed(_CREDENTIALS_UNAVAILABLE)
             return
-        result = exchange_service.test_connection(account.provider.value, *credentials)
+        result = exchange_service.test_connection(str(account.provider), *credentials)
         account.status = ExchangeStatusEnum.CONNECTED if result.ok else ExchangeStatusEnum.ERROR
         await self.db.commit()
         self.operating_successfully(_build_connection_response(result))
@@ -393,7 +393,7 @@ class SyncExchangeBalanceViewModel(_AuthedExchangeViewModel):
             self.operating_failed(_CREDENTIALS_UNAVAILABLE)
             return
         try:
-            balance = exchange_service.fetch_balance(account.provider.value, *credentials)
+            balance = exchange_service.fetch_balance(str(account.provider), *credentials)
         except (ExchangeCredentialsError, ExchangeRequestError) as exc:
             self.operating_failed(str(exc))
             return
@@ -438,7 +438,7 @@ class GetExchangePermissionViewModel(_AuthedExchangeViewModel):
             self.operating_failed(_CREDENTIALS_UNAVAILABLE)
             return
         try:
-            permissions = exchange_service.fetch_permissions(account.provider.value, *credentials)
+            permissions = exchange_service.fetch_permissions(str(account.provider), *credentials)
         except (ExchangeCredentialsError, ExchangeRequestError) as exc:
             self.operating_failed(str(exc))
             return
