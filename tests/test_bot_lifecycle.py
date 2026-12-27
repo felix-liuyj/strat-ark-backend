@@ -2,18 +2,22 @@
 
 import secrets
 import unittest
+from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi import Request
+from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from forms.bot import BotActionForm
+from forms.bot import BotActionForm, BotCreateForm, BotUpdateForm
 from libs.auth.permissions import PermissionChecker
+from libs.guardian import _inspect_bot, _reconcile_once
 from libs.integrations.freqtrade import (
     FreqtradeUnavailableError,
     InstanceCredentials,
     InstanceInfo,
     OrchestratorConfig,
+    fetch_daily_profit_pct,
     start_trading,
 )
 from libs.response import ResponseStatusCodeEnum
@@ -43,6 +47,68 @@ class BotLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.account = ExchangeAccount(id=1, user_id=1, provider="binance", permission="read_trade")
         self.config = OrchestratorConfig("https://example.invalid", secrets.token_urlsafe(), "", 2)
         self.creds = InstanceCredentials("https://example.invalid", "example", secrets.token_urlsafe())
+
+    def test_validate_limits(self) -> None:
+        base = {"name": "test", "exchangeAccountId": 1, "strategyId": 1, "pairs": ["BTC/USDT"], "acknowledged": True}
+        for key, value in (
+            ("stoploss", "NaN"), ("maxLeverage", "0x"), ("maxDrawdownLimit", "101"),
+            ("dailyLossLimit", "-1%"), ("maxPosition", "0%"), ("trailingStop", "Infinity"),
+        ):
+            with self.assertRaises(ValidationError):
+                BotCreateForm.model_validate(base | {key: value})
+        with self.assertRaises(ValidationError):
+            BotUpdateForm(stoploss="00")
+        self.assertEqual(BotUpdateForm(trailingStop="0%").trailingStop, "0%")
+        self.assertEqual(BotCreateForm.model_validate(base).dailyLossLimit, "3%")
+
+    async def test_daily_profit_requires_fresh_data(self) -> None:
+        today = datetime.now(UTC).date().isoformat()
+        with patch("libs.integrations.freqtrade._instance_get") as fetch:
+            for rows in ([], [{"date": today}], [{"date": "2000-01-01", "rel_profit": -0.5}]):
+                fetch.return_value = {"data": rows}
+                with self.assertRaises(FreqtradeUnavailableError):
+                    await fetch_daily_profit_pct(self.creds)
+            fetch.return_value = {"data": [{"date": today, "rel_profit": -0.02999999}]}
+            self.assertGreater(await fetch_daily_profit_pct(self.creds), -3.0)
+            fetch.return_value = {"data": [{"date": today, "rel_profit": -0.29}]}
+            self.assertEqual(await fetch_daily_profit_pct(self.creds), -29.0)
+
+    async def test_guardian_reads_back_after_timeout(self) -> None:
+        self.bot.daily_loss_limit = "3%"
+        running = InstanceInfo("stratark-bot-7", "running", "healthy")
+        exited = InstanceInfo("stratark-bot-7", "exited", "none")
+        with (
+            patch("libs.guardian._instance_credentials", return_value=self.creds),
+            patch("libs.guardian.freqtrade_service.check_mode") as mode,
+            patch("libs.guardian.freqtrade_service.fetch_daily_profit_pct", return_value=-3),
+            patch("libs.guardian.freqtrade_service.get_instance", side_effect=[running, running, running, exited]),
+            patch("libs.guardian.freqtrade_service.stop_instance", side_effect=FreqtradeUnavailableError()) as stop,
+        ):
+            event = await _inspect_bot(self.config, self.bot)
+            self.assertEqual(self.bot.status, BotStatusEnum.UNKNOWN)
+            self.assertIn("未确认", event.title)
+            stop.assert_awaited_once()
+            mode.assert_awaited_once_with(self.creds, False)
+            self.bot.status = BotStatusEnum.RUNNING
+            event = await _inspect_bot(self.config, self.bot)
+            self.assertEqual(self.bot.status, BotStatusEnum.STOPPED)
+            self.assertIn("已停机", event.title)
+
+    async def test_guardian_continues_after_one_instance_fails(self) -> None:
+        db = MagicMock(spec=AsyncSession)
+        db.scalars.return_value = MagicMock()
+        db.scalars.return_value.all.return_value = [1, 2]
+        event = MagicMock(user_id=1, id=7, title="已停机", rule_type="daily_loss_limit")
+        with (
+            patch("libs.guardian.new_async_session") as session,
+            patch("libs.guardian.get_engine_connection_config"),
+            patch("libs.guardian.freqtrade_service.resolve_orchestrator_config", return_value=self.config),
+            patch("libs.guardian._reconcile_bot", side_effect=[FreqtradeUnavailableError("超时"), event]),
+            patch("libs.guardian._deliver") as deliver,
+        ):
+            session.return_value.__aenter__.return_value = db
+            await _reconcile_once()
+            deliver.assert_awaited_once_with(1, "daily_loss", "risk", 7, "已停机")
 
     async def test_mismatched_engine_mode_never_starts(self) -> None:
         state = {"dry_run": False, "strategy": "Trend", "state": "stopped"}

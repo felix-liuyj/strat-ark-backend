@@ -20,6 +20,7 @@ import math
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from decimal import Decimal
 from typing import Any
 
 import httpx
@@ -511,8 +512,9 @@ async def fetch_logs(creds: InstanceCredentials, level: str | None = None, limit
 async def fetch_daily_profit_pct(creds: InstanceCredentials) -> float:
     """当日收益百分比（GET /api/v1/daily?timescale=1），守护轮询的日亏检查用。"""
     payload = await _instance_get(creds, "/api/v1/daily", {"timescale": 1})
-    rows = payload.get("data", [])
-    if not rows:
-        return 0.0
-    raw = rows[0].get("rel_profit", 0)
-    return round(float(raw or 0) * 100, 4)
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise FreqtradeUnavailableError("缺少当日盈亏记录")
+    if rows[0].get("date") != datetime.now(UTC).date().isoformat():
+        raise FreqtradeUnavailableError("当日盈亏记录尚未更新")
+    return float(Decimal(str(_number(rows[0].get("rel_profit")))) * 100)
