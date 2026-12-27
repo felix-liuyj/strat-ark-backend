@@ -7,10 +7,12 @@ from forms.trade import CancelOrderForm
 from libs.auth.permissions import PermissionChecker, get_permission_checker
 from libs.ctrl.db import get_db
 from libs.response import BaseResponseModel, create_response
+from models.bot import BotRunModeEnum
 from responses.trade import (
     OpenOrderResponseData,
     PositionResponseData,
     TradeExportResponseData,
+    TradeOverviewResponseData,
     TradeResponseData,
     TradeStatsResponseData,
 )
@@ -20,6 +22,7 @@ from view_models.trades import (
     ListOpenOrdersViewModel,
     ListPositionsViewModel,
     ListTradesViewModel,
+    TradeOverviewViewModel,
     TradeStatsViewModel,
 )
 
@@ -78,10 +81,11 @@ async def get_trade_stats(
 )
 async def export_trades(
     request: Request,
+    run_mode: BotRunModeEnum | None = Query(None, description="筛选运行模式"),
     checker: PermissionChecker = Depends(get_permission_checker),
     db: AsyncSession = Depends(get_db),
 ) -> BaseResponseModel:
-    return await create_response(ExportTradesViewModel, request, db, checker=checker)
+    return await create_response(ExportTradesViewModel, request, db, checker=checker, run_mode=run_mode)
 
 
 @router.get(
@@ -128,4 +132,20 @@ async def cancel_order(
     checker: PermissionChecker = Depends(get_permission_checker),
     db: AsyncSession = Depends(get_db),
 ) -> BaseResponseModel:
-    return await create_response(CancelOrderViewModel, request, db, checker=checker, order_id=order_id)
+    return await create_response(CancelOrderViewModel, request, db, checker=checker, order_id=order_id, form=form)
+
+
+@router.get(
+    "/trades/overview",
+    response_model=BaseResponseModel[TradeOverviewResponseData],
+    summary="交易总览",
+    description="按运行模式汇总运行中机器人的持仓、成交、挂单和已平仓统计。",
+    tags=["StratArk/交易记录"],
+)
+async def get_trade_overview(
+    request: Request,
+    run_mode: BotRunModeEnum = Query(..., description="运行模式"),
+    checker: PermissionChecker = Depends(get_permission_checker),
+    db: AsyncSession = Depends(get_db),
+) -> BaseResponseModel:
+    return await create_response(TradeOverviewViewModel, request, db, checker=checker, run_mode=run_mode)

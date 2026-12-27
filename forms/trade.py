@@ -14,4 +14,6 @@ __all__ = ("CancelOrderForm",)
 class CancelOrderForm(ApiFormModel):
     """取消未完成订单（可选附带取消原因）。"""
 
-    reason: str | None = Body(None, embed=True, description="取消原因")
+    confirmed: bool = Body(False, embed=True, description="已确认撤销此交易的挂单")
+    totpCode: str | None = Body(None, embed=True, pattern=r"^[0-9]{6}$", description="实盘验证码")
+    reason: str | None = Body(None, max_length=120, embed=True, description="取消原因")

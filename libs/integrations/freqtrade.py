@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -30,13 +31,17 @@ __all__ = (
     "InstanceCredentials",
     "InstanceInfo",
     "LogEntry",
+    "OpenOrder",
     "OrchestratorConfig",
     "PositionSnapshot",
     "TradeRecord",
+    "cancel_trade_orders",
+    "check_mode",
     "create_instance",
     "fetch_daily_profit_pct",
     "fetch_logs",
     "fetch_positions",
+    "fetch_status",
     "fetch_trades",
     "get_instance",
     "remove_instance",
@@ -116,6 +121,7 @@ class TradeRecord:
     opened_at: datetime
     closed_at: datetime
     duration: str
+    trade_id: int
 
 
 @dataclass(slots=True)
@@ -131,6 +137,24 @@ class PositionSnapshot:
     unrealized_pnl_amount: float
     unrealized_pnl_pct: float
     stop_loss_price: float
+    opened_at: datetime
+    trade_id: int
+    leverage: float | None
+
+
+@dataclass(slots=True)
+class OpenOrder:
+    trade_id: int
+    order_id: str
+    pair: str
+    direction: str
+    side: str
+    kind: str
+    price: float
+    amount: float
+    filled: float
+    created_at: datetime | None
+    cancelable: bool
 
 
 @dataclass(slots=True)
@@ -152,9 +176,7 @@ def _require_orchestrator(cfg: OrchestratorConfig) -> tuple[str, dict[str, str]]
     return str(cfg.url), {"Authorization": f"Bearer {cfg.token}"}
 
 
-async def _orchestrator_request(
-    cfg: OrchestratorConfig, method: str, path: str, json_body: dict | None = None
-) -> Any:
+async def _orchestrator_request(cfg: OrchestratorConfig, method: str, path: str, json_body: dict | None = None) -> Any:
     base, headers = _require_orchestrator(cfg)
     try:
         async with httpx.AsyncClient(timeout=cfg.timeout or _HTTP_TIMEOUT) as client:
@@ -178,9 +200,7 @@ def _instance_from_payload(payload: dict) -> InstanceInfo:
     )
 
 
-async def create_instance(
-    cfg: OrchestratorConfig, *, ref: str, strategy: str, env: dict[str, str]
-) -> InstanceInfo:
+async def create_instance(cfg: OrchestratorConfig, *, ref: str, strategy: str, env: dict[str, str]) -> InstanceInfo:
     """创建并启动 bot 实例容器（仅替换已停止的同名实例，携带最新配置与凭证）。"""
     payload = await _orchestrator_request(
         cfg,
@@ -225,16 +245,12 @@ async def _instance_get(creds: InstanceCredentials, path: str, params: dict | No
     return await _instance_request(creds, "GET", path, params)
 
 
-async def _instance_request(
-    creds: InstanceCredentials, method: str, path: str, params: dict | None = None
-) -> Any:
+async def _instance_request(creds: InstanceCredentials, method: str, path: str, params: dict | None = None) -> Any:
     """带 JWT 的实例 REST 请求：先 Basic 登录换 access_token，再请求目标端点。"""
     base = creds.api_url.rstrip("/")
     try:
         async with httpx.AsyncClient(timeout=_HTTP_TIMEOUT) as client:
-            login = await client.post(
-                f"{base}/api/v1/token/login", auth=(creds.username, creds.password)
-            )
+            login = await client.post(f"{base}/api/v1/token/login", auth=(creds.username, creds.password))
             login.raise_for_status()
             token = str(login.json().get("access_token", ""))
             response = await client.request(
@@ -287,59 +303,192 @@ def _format_duration(opened_at: datetime, closed_at: datetime) -> str:
     return f"{hours}h {minutes:02d}m"
 
 
-async def fetch_trades(creds: InstanceCredentials, limit: int = 50) -> list[TradeRecord]:
-    """已平仓交易（GET /api/v1/trades）。"""
-    payload = await _instance_get(creds, "/api/v1/trades", {"limit": limit})
-    records: list[TradeRecord] = []
-    for row in payload.get("trades", []):
-        if row.get("is_open"):
-            continue  # 未平仓由 fetch_positions（/status）表达，trades 仅历史成交
-        opened_at = _parse_dt(row.get("open_date"))
-        closed_at = _parse_dt(row.get("close_date"))
-        records.append(
-            TradeRecord(
-                pair=str(row.get("pair", "")),
-                side="short" if row.get("is_short") else "long",
-                open_price=float(row.get("open_rate", 0) or 0),
-                close_price=float(row.get("close_rate", 0) or 0),
-                amount=float(row.get("amount", 0) or 0),
-                pnl_amount=round(float(row.get("close_profit_abs", 0) or 0), 2),
-                pnl_pct=round(float(row.get("close_profit", 0) or 0) * 100, 2),
-                opened_at=opened_at,
-                closed_at=closed_at,
-                duration=_format_duration(opened_at, closed_at),
+async def check_mode(creds: InstanceCredentials, dry_run: bool) -> None:
+    config = await _instance_get(creds, "/api/v1/show_config")
+    if not isinstance(config, dict) or config.get("dry_run") is not dry_run:
+        raise FreqtradeUnavailableError("交易模式不一致，请核对机器人状态")
+
+
+def _number(value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise FreqtradeUnavailableError("交易数据缺失，请刷新重试")
+    return float(value)
+
+
+def _time(value: Any) -> datetime:
+    try:
+        return datetime.fromtimestamp(_number(value) / 1000, UTC)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise FreqtradeUnavailableError("交易时间异常，请刷新重试") from exc
+
+
+def _trade_id(row: Any) -> int:
+    if (
+        not isinstance(row, dict)
+        or type(row.get("trade_id")) is not int
+        or row["trade_id"] <= 0
+        or not isinstance(row.get("pair"), str)
+        or not row["pair"]
+        or not isinstance(row.get("is_short"), bool)
+    ):
+        raise FreqtradeUnavailableError("交易记录不完整，请刷新重试")
+    return row["trade_id"]
+
+
+def _trade(row: dict) -> TradeRecord:
+    trade_id = _trade_id(row)
+    opened = _time(row.get("open_timestamp"))
+    closed = _time(row.get("close_timestamp"))
+    if row.get("is_open") is not False or closed < opened:
+        raise FreqtradeUnavailableError("成交状态已变化，请刷新重试")
+    return TradeRecord(
+        trade_id=trade_id,
+        pair=row["pair"],
+        side="short" if row["is_short"] else "long",
+        open_price=_number(row.get("open_rate")),
+        close_price=_number(row.get("close_rate")),
+        amount=_number(row.get("amount")),
+        pnl_amount=_number(row.get("profit_abs", row.get("close_profit_abs"))),
+        pnl_pct=round(_number(row.get("profit_ratio", row.get("close_profit"))) * 100, 4),
+        opened_at=opened,
+        closed_at=closed,
+        duration=_format_duration(opened, closed),
+    )
+
+
+async def fetch_trades(creds: InstanceCredentials, limit: int | None = None) -> list[TradeRecord]:
+    """按成交 ID 翻页，拒绝把缺页、重复页或变化中的总数计入统计。"""
+    records: dict[int, TradeRecord] = {}
+    total: int | None = None
+    while total is None or len(records) < total:
+        size = min(limit, 500) if limit is not None else 500
+        params = {"limit": size, "offset": len(records), "order_by_id": limit is None}
+        payload = await _instance_get(creds, "/api/v1/trades", params)
+        rows = payload.get("trades") if isinstance(payload, dict) else None
+        if (
+            not isinstance(rows, list)
+            or type(payload.get("total_trades")) is not int
+            or payload.get("offset") != len(records)
+            or payload.get("trades_count") != len(rows)
+            or (total is not None and total != payload["total_trades"])
+        ):
+            raise FreqtradeUnavailableError("交易历史已变化，请刷新重试")
+        total = payload["total_trades"]
+        if len(records) + len(rows) > total or (not rows and total > len(records)):
+            raise FreqtradeUnavailableError("交易历史不完整，请刷新重试")
+        for row in rows:
+            trade = _trade(row)
+            if trade.trade_id in records:
+                raise FreqtradeUnavailableError("成交重复，请刷新重试")
+            records[trade.trade_id] = trade
+        if limit is not None and len(records) >= limit:
+            break
+    return sorted(records.values(), key=lambda item: item.closed_at, reverse=True)[:limit]
+
+
+def _position(row: dict) -> PositionSnapshot:
+    return PositionSnapshot(
+        trade_id=_trade_id(row),
+        opened_at=_time(row.get("open_timestamp")),
+        pair=row["pair"],
+        side="short" if row["is_short"] else "long",
+        open_price=_number(row.get("open_rate")),
+        current_price=_number(row.get("current_rate")),
+        amount=_number(row.get("amount")),
+        value_usdt=_number(row.get("stake_amount")),
+        unrealized_pnl_amount=_number(row.get("profit_abs")),
+        unrealized_pnl_pct=round(_number(row.get("profit_ratio")) * 100, 4),
+        stop_loss_price=_number(row.get("stop_loss_abs") or 0),
+        leverage=_number(row["leverage"]) if row.get("leverage") is not None else None,
+    )
+
+
+def _orders(row: dict) -> list[OpenOrder]:
+    orders = row.get("orders")
+    if not isinstance(orders, list) or any(
+        not isinstance(o, dict) or type(o.get("is_open")) is not bool for o in orders
+    ):
+        raise FreqtradeUnavailableError("订单明细不完整，请刷新重试")
+    pending = [o for o in orders if o["is_open"]]
+    if row.get("has_open_orders") and not pending:
+        raise FreqtradeUnavailableError("挂单状态已变化，请刷新重试")
+    result: list[OpenOrder] = []
+    for order in pending:
+        amount, filled = _number(order.get("amount")), _number(order.get("filled"))
+        if (
+            not order.get("order_id")
+            or amount <= 0
+            or not 0 <= filled < amount
+            or order.get("pair") != row["pair"]
+            or order.get("ft_order_side") not in {"buy", "sell", "stoploss"}
+        ):
+            raise FreqtradeUnavailableError("挂单明细异常，请刷新重试")
+        kind = order.get("order_type")
+        result.append(
+            OpenOrder(
+                trade_id=row["trade_id"],
+                order_id=str(order["order_id"]),
+                pair=row["pair"],
+                direction="short" if row["is_short"] else "long",
+                side=order["ft_order_side"],
+                kind=kind if kind in {"limit", "market"} and order["ft_order_side"] != "stoploss" else "stop",
+                price=_number(order.get("safe_price")),
+                amount=amount,
+                filled=filled,
+                created_at=_time(order["order_timestamp"]) if order.get("order_timestamp") else None,
+                cancelable=len(pending) == 1
+                and order["ft_order_side"] != "stoploss"
+                and kind == "limit"
+                and row.get("has_open_orders") is True
+                and order.get("status") == "open",
             )
         )
-    return records
+    return result
+
+
+async def fetch_status(creds: InstanceCredentials) -> tuple[list[PositionSnapshot], list[OpenOrder]]:
+    payload = await _instance_get(creds, "/api/v1/status")
+    if not isinstance(payload, list):
+        raise FreqtradeUnavailableError("持仓状态不可用，请刷新重试")
+    positions: list[PositionSnapshot] = []
+    orders: list[OpenOrder] = []
+    for row in payload:
+        _trade_id(row)
+        orders.extend(_orders(row))
+        if _number(row.get("amount")) > 0:
+            if row.get("open_fill_timestamp") is not None:
+                positions.append(_position(row))
+            elif not row.get("has_open_orders"):
+                raise FreqtradeUnavailableError("持仓成交时间缺失，请刷新重试")
+    return positions, orders
 
 
 async def fetch_positions(creds: InstanceCredentials) -> list[PositionSnapshot]:
-    """未平仓持仓（GET /api/v1/status）。"""
-    payload = await _instance_get(creds, "/api/v1/status")
-    positions: list[PositionSnapshot] = []
-    for row in payload if isinstance(payload, list) else []:
-        open_rate = float(row.get("open_rate", 0) or 0)
-        current_rate = float(row.get("current_rate", 0) or 0)
-        amount = float(row.get("amount", 0) or 0)
-        positions.append(
-            PositionSnapshot(
-                pair=str(row.get("pair", "")),
-                side="short" if row.get("is_short") else "long",
-                open_price=open_rate,
-                current_price=current_rate,
-                amount=amount,
-                value_usdt=round(float(row.get("stake_amount", 0) or 0), 2),
-                unrealized_pnl_amount=round(float(row.get("profit_abs", 0) or 0), 2),
-                unrealized_pnl_pct=round(float(row.get("profit_ratio", 0) or 0) * 100, 2),
-                stop_loss_price=float(row.get("stop_loss_abs", 0) or 0),
-            )
-        )
+    positions, _ = await fetch_status(creds)
     return positions
 
 
-async def fetch_logs(
-    creds: InstanceCredentials, level: str | None = None, limit: int = 100
-) -> list[LogEntry]:
+async def cancel_trade_orders(creds: InstanceCredentials, order: OpenOrder) -> bool:
+    """引擎操作以交易为单位。仅允许唯一普通挂单，回读原单终态，不重发。"""
+    if not order.cancelable:
+        return False
+    with suppress(FreqtradeUnavailableError):
+        await _instance_request(creds, "DELETE", f"/api/v1/trades/{order.trade_id}/open-order")
+    detail = await _instance_get(creds, f"/api/v1/trade/{order.trade_id}")
+    if not isinstance(detail, dict) or detail.get("trade_id") != order.trade_id or detail.get("pair") != order.pair:
+        return False
+    if not isinstance(detail.get("orders"), list):
+        return False
+    return any(
+        isinstance(item, dict)
+        and item.get("order_id") == order.order_id
+        and item.get("is_open") is False
+        and item.get("status") in {"canceled", "cancelled"}
+        for item in detail.get("orders") or []
+    )
+
+
+async def fetch_logs(creds: InstanceCredentials, level: str | None = None, limit: int = 100) -> list[LogEntry]:
     """实例日志（GET /api/v1/logs；freqtrade 行格式 [date, ts, name, level, message]）。"""
     payload = await _instance_get(creds, "/api/v1/logs", {"limit": limit})
     entries: list[LogEntry] = []
