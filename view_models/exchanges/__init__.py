@@ -19,6 +19,7 @@ from forms.exchange import (
 )
 from libs.auth.permissions import PermissionChecker
 from libs.crypto import decrypt_text
+from libs.equity_history import record_balance, reset_history
 from libs.exchange_accounts import apply_permissions, decrypt_credentials, set_credentials
 from libs.integrations import exchange as exchange_service
 from libs.integrations.exchange import ExchangeCredentialsError, ExchangeRequestError
@@ -231,6 +232,7 @@ class CreateExchangeAccountViewModel(_AuthedExchangeViewModel):
             return
         existing = await self.db.scalar(select(ExchangeAccount.id).where(ExchangeAccount.user_id == user_id).limit(1))
         account.is_default = existing is None
+        await reset_history(self.db, user_id)
         self.db.add(account)
         await self.db.flush()
         self.set_audit_resource_id(str(account.id))
@@ -284,6 +286,7 @@ class UpdateExchangeAccountViewModel(_AuthedExchangeViewModel):
             except (ExchangeCredentialsError, ExchangeRequestError) as exc:
                 self.illegal_parameters(str(exc))
                 return
+            await reset_history(self.db, account.user_id)
         if self.form.ipWhitelist is not None:
             account.ip_whitelist = self.form.ipWhitelist.strip()
 
@@ -325,6 +328,7 @@ class DeleteExchangeAccountViewModel(_AuthedExchangeViewModel):
             self.illegal_parameters("该账户仍被交易机器人绑定，请先删除或改绑相关机器人")
             return
 
+        await reset_history(self.db, account.user_id)
         was_default = account.is_default
         await self.db.delete(account)
         await self.db.flush()
@@ -453,6 +457,7 @@ class SyncExchangeBalanceViewModel(_AuthedExchangeViewModel):
         synced_at = balance.synced_at.isoformat(timespec="seconds")
         account.balance_usdt = balance.total_usdt
         account.last_synced_at = synced_at
+        await record_balance(self.db, account.user_id, balance.synced_at)
         await self.db.commit()
 
         self.operating_successfully(

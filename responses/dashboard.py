@@ -22,9 +22,9 @@ class DashboardTopbarResponseData(ApiResponseModel):
 
     totalEquity: float = Field(..., description="总权益数值")
     totalEquityLabel: str = Field(..., description="总权益展示文案")
-    todayPnlPct: float = Field(..., description="今日盈亏百分比")
+    todayPnlPct: float | None = Field(None, description="没有期初本金时不计算收益率")
     todayPnlLabel: str = Field(..., description="今日盈亏展示文案")
-    mode: str = Field(..., description="账户模式：dry / live")
+    mode: str = Field(..., description="运行状态 dry / live / mixed / idle")
     unreadNotifications: int = Field(..., description="未读通知数量")
 
 
@@ -78,7 +78,7 @@ class DashboardBotResponseData(ApiResponseModel):
     subtitle: str = Field(..., description="策略 / 交易所 / 周期")
     status: str = Field(..., description="状态")
     pnlLabel: str = Field(..., description="收益展示")
-    positionsCount: int = Field(..., description="当前持仓数量")
+    positionsCount: int | None = Field(..., description="当前持仓数量")
 
 
 class DashboardSignalResponseData(ApiResponseModel):
@@ -104,12 +104,15 @@ class DashboardPositionResponseData(ApiResponseModel):
     sizeLabel: str = Field(..., description="数量展示")
     valueLabel: str = Field(..., description="持仓价值展示")
     pnlLabel: str = Field(..., description="浮动盈亏展示")
+    runMode: str = Field(..., description="持仓模式")
     botName: str = Field(..., description="来源 Bot")
 
 
 class DashboardOverviewResponseData(ApiResponseModel):
     """Dashboard 页面聚合数据。"""
 
+    equityHistory: list[tuple[int, float]] = Field(default_factory=list, description="UTC 秒与账户合计余额 USDT")
+    tradingUnavailable: bool = Field(False, description="运行实例数据未完整取得")
     topbar: DashboardTopbarResponseData = Field(..., description="顶部状态栏")
     risk: DashboardRiskStatusResponseData = Field(..., description="风控状态")
     metrics: list[DashboardMetricResponseData] = Field(..., description="KPI 指标卡")
