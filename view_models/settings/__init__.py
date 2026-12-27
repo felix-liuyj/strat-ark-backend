@@ -160,7 +160,7 @@ async def _load_group(db: AsyncSession, user_id: int, group: SystemConfigGroupEn
         )
     ).all()
     defaults = dict(_GROUP_DEFAULTS.get(group, {}))
-    defaults.update({row.key: row.value for row in rows})
+    defaults.update({row.key: row.value for row in rows if row.key in defaults})
     return defaults
 
 
@@ -249,6 +249,9 @@ class UpdateConfigGroupViewModel(BaseViewModel):
 
         if group == SystemConfigGroupEnum.PROMPT:
             self.illegal_parameters("Prompt 模板请使用模板专用接口")
+            return
+        if self.form.items.keys() - _GROUP_DEFAULTS.get(group, {}).keys():
+            self.illegal_parameters("设置项已变化，请刷新后重试")
             return
 
         rows = (

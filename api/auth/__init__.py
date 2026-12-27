@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from forms.auth import (
     ChangePasswordForm,
     LoginForm,
+    LoginVerificationForm,
     OAuthExchangeForm,
     RefreshTokenForm,
     RegisterForm,
@@ -19,11 +20,12 @@ from libs.auth.permissions import (
 )
 from libs.ctrl.db import get_db
 from libs.response import BaseResponseModel, create_response
-from responses.auth import AuthTokenResponseData, UserProfileResponseData
+from responses.auth import AuthTokenResponseData, LoginChallengeData, UserProfileResponseData
 from view_models.auth import (
     ChangePasswordViewModel,
     GetCurrentUserViewModel,
     ListUsersViewModel,
+    LoginVerificationViewModel,
     LoginViewModel,
     LogoutViewModel,
     OAuthExchangeViewModel,
@@ -71,9 +73,9 @@ async def register(
 
 @router.post(
     "/auth/login",
-    response_model=BaseResponseModel[AuthTokenResponseData],
+    response_model=BaseResponseModel[AuthTokenResponseData | LoginChallengeData],
     summary="登录",
-    description="通过邮箱和密码登录，返回访问令牌和刷新令牌。",
+    description="启用两步验证后先返回 2107 和一次性验证凭证，验证通过才签发令牌。",
     tags=["StratArk/认证 Auth"],
 )
 async def login(
@@ -85,8 +87,21 @@ async def login(
 
 
 @router.post(
-    "/oauth/exchange",
+    "/auth/login/verification",
     response_model=BaseResponseModel[AuthTokenResponseData],
+    summary="完成两步登录验证",
+    description="验证一次性登录凭证和身份验证器验证码，通过后签发平台会话。",
+    tags=["StratArk/认证 Auth"],
+)
+async def verify_login(
+    request: Request, form: LoginVerificationForm, db: AsyncSession = Depends(get_db)
+) -> BaseResponseModel:
+    return await create_response(LoginVerificationViewModel, request, db, form=form)
+
+
+@router.post(
+    "/oauth/exchange",
+    response_model=BaseResponseModel[AuthTokenResponseData | LoginChallengeData],
     summary="OAuth 登录授权码交换",
     description="使用前端 Public PKCE 流程得到的授权码换取自家访问令牌和刷新令牌。",
     tags=["StratArk/认证 Auth"],

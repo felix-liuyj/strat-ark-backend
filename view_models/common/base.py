@@ -1,6 +1,6 @@
 """ViewModel base classes."""
 
-import secrets
+import hashlib
 from time import perf_counter
 from typing import Any, Self
 
@@ -31,7 +31,14 @@ class BaseViewModel:
     async def __aenter__(self) -> BaseResponseModel:
         await self._init_audit_context()
         before_started = perf_counter()
-        await self.before()
+        try:
+            await self.before()
+        except Exception as exc:
+            # __aenter__ 抛错时 Python 不会调用 __aexit__。
+            if self._audit_context:
+                self._audit_context.mark_failed(type(exc).__name__)
+            await self._save_audit_log()
+            raise
         record_request_timing(self.request, "viewModelBefore", (perf_counter() - before_started) * 1000)
 
         build_started = perf_counter()
@@ -42,6 +49,8 @@ class BaseViewModel:
     async def __aexit__(self, exc_type: type | None, exc_val: Exception | None, exc_tb: Any) -> bool:
         if exc_type and self._audit_context:
             self._audit_context.mark_failed(exc_type.__name__)
+        elif self._audit_context and self.status_code.value.startswith(("2", "3")):
+            self._audit_context.mark_failed(self.status_code.name)
         await self._save_audit_log()
         await self.after()
         return False
@@ -151,19 +160,19 @@ class BaseViewModel:
 
     @staticmethod
     def _otp_code_key(purpose: str, email: str) -> str:
-        return f"vcode:{purpose}:{email}"
+        return f"{get_settings().APP_ENV}:stratark:vcode:{purpose}:{hashlib.sha256(email.encode()).hexdigest()}"
 
     @staticmethod
     def _otp_limit_key(email: str) -> str:
-        return f"vcode:limit:{email}"
+        return BaseViewModel._otp_code_key("limit", email)
 
     async def _verify_otp(self, email: str, code: str, purpose: str) -> bool:
         """校验验证码并在成功后从 Redis 删除，返回是否匹配。"""
         from libs import redis_cache
 
         key = self._otp_code_key(purpose, email)
-        stored = await redis_cache.get(key)
-        if stored is None or not secrets.compare_digest(stored, code):
-            return False
-        await redis_cache.delete(key)
-        return True
+        # 校验和消费在同一条 Redis 命令中完成，避免并发重置重复成功。
+        return bool(await redis_cache.eval(
+            "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0",
+            1, key, code,
+        ))

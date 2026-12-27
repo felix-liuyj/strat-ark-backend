@@ -2,12 +2,14 @@
 
 from fastapi import Body
 
+from forms.auth import OAuthExchangeForm
 from libs.schema import ApiFormModel
-from models.user_center import ApiKeyPermissionEnum, OAuthProviderEnum
+from models.user_center import ApiKeyPermissionEnum
 
 __all__ = (
     "BindOAuthForm",
     "CreateApiKeyForm",
+    "UnbindOAuthForm",
     "UpdateTwoFactorForm",
 )
 
@@ -25,14 +27,14 @@ class CreateApiKeyForm(ApiFormModel):
     expiryDays: int | None = Body(None, embed=True, description="有效天数；不传表示永不过期")
 
 
-class BindOAuthForm(ApiFormModel):
-    """绑定第三方账号。
+class BindOAuthForm(OAuthExchangeForm):
+    """回调必须属于发起绑定的本地账号。"""
 
-    当前绑定必须经真实 OAuth 授权码回调完成；直接提交 provider 不会落库绑定。
-    """
+    userId: int = Body(..., embed=True, gt=0, description="发起绑定的用户")
 
-    provider: OAuthProviderEnum = Body(..., embed=True, description="提供方：google / microsoft / github / apple")
-    accountLabel: str = Body("", embed=True, description="第三方账号展示标识")
+
+class UnbindOAuthForm(ApiFormModel):
+    password: str = Body("", embed=True, description="解绑最后一种第三方登录时验证本地密码")
 
 
 class UpdateTwoFactorForm(ApiFormModel):

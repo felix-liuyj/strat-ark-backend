@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, Path, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from forms.user_center import BindOAuthForm, CreateApiKeyForm, UpdateTwoFactorForm
+from forms.user_center import BindOAuthForm, CreateApiKeyForm, UnbindOAuthForm, UpdateTwoFactorForm
 from libs.auth.permissions import PermissionChecker, get_permission_checker
 from libs.ctrl.db import get_db
 from libs.response import BaseResponseModel, create_response
@@ -102,7 +102,7 @@ async def list_oauth_bindings(
     "/user/oauth-bindings/bind",
     response_model=BaseResponseModel[OAuthBindingResponseData],
     summary="绑定第三方账号",
-    description="绑定指定第三方账号；当前必须经真实 OAuth 授权回调，直接绑定会返回业务失败。",
+    description="验证当前用户发起的 OAuth 授权码及 PKCE，绑定已验证的第三方身份。",
     tags=["StratArk/用户中心"],
 )
 async def bind_oauth(
@@ -123,11 +123,12 @@ async def bind_oauth(
 )
 async def unbind_oauth(
     request: Request,
+    form: UnbindOAuthForm | None = None,
     provider: OAuthProviderEnum = Path(..., description="提供方：google / microsoft / github / apple"),
     checker: PermissionChecker = Depends(get_permission_checker),
     db: AsyncSession = Depends(get_db),
 ) -> BaseResponseModel:
-    return await create_response(UnbindOAuthViewModel, request, db, provider=provider, checker=checker)
+    return await create_response(UnbindOAuthViewModel, request, db, provider=provider, checker=checker, form=form)
 
 
 @router.get(

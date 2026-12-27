@@ -203,7 +203,7 @@ def _microsoft_identity(claims: dict[str, Any]) -> VerifiedOAuthIdentity:
         provider="microsoft",
         subject=subject,
         email=email,
-        email_verified=bool(email),
+        email_verified=bool(_claim_str(claims, "email")) and _claim_bool(claims, "email_verified"),
         name=_claim_str(claims, "name"),
         picture=None,
         raw_claims=claims,

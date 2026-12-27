@@ -26,9 +26,15 @@ class User(Base, TimestampMixin):
     stripe_customer_id: Mapped[str | None] = mapped_column(String(64), nullable=True, default=None, index=True)
 
     def set_password(self, password: str) -> None:
+        if len(password.encode("utf-8")) > 72:
+            from libs.handler.exceptions import AppServiceException
+
+            raise AppServiceException("密码过长，请将密码控制在 72 字节以内")
         self.hashed_password = bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
     def verify_password(self, password: str) -> bool:
+        if len(password.encode("utf-8")) > 72:
+            return False
         return bcrypt.checkpw(
             password.encode("utf-8"),
             self.hashed_password.encode("utf-8"),

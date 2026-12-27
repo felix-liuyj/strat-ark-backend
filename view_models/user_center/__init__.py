@@ -9,14 +9,19 @@ import secrets
 from datetime import UTC, datetime, timedelta
 
 from fastapi import Request
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from forms.user_center import BindOAuthForm, CreateApiKeyForm, UpdateTwoFactorForm
+from configs import get_settings
+from forms.user_center import BindOAuthForm, CreateApiKeyForm, UnbindOAuthForm, UpdateTwoFactorForm
 from libs.auth.permissions import PermissionChecker
+from libs.auth.session import block_legacy_refresh
 from libs.crypto import decrypt_text, encrypt_text
+from libs.integrations.oauth_login import VerifiedOAuthIdentity, exchange_oauth_code
 from libs.totp import generate_secret, provisioning_uri, verify_code
 from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum
+from models.oauth_identity import OAuthIdentity
 from models.settings import SystemConfig, SystemConfigGroupEnum
 from models.user import User
 from models.user_center import (
@@ -248,7 +253,7 @@ class ListOAuthBindingsViewModel(BaseViewModel):
 
 
 class BindOAuthViewModel(BaseViewModel):
-    """绑定第三方账号。真实 OAuth 授权流程未完成前拒绝直接绑定。"""
+    """仅绑定已验签的身份，不切换本地会话。"""
 
     audit_action = AuditActionEnum.UPDATE
     audit_resource = "oauth_binding"
@@ -269,10 +274,62 @@ class BindOAuthViewModel(BaseViewModel):
     async def before(self) -> None:
         await super().before()
         self.checker.require_auth()
-        provider = self.form.provider
+        user_id = int(self.checker.user_id)
+        self.set_audit_resource_id(self.form.provider.value)
+        if self.form.userId != user_id:
+            self.forbidden("登录账号已切换，请重新发起绑定")
+            return
+        try:
+            identity = await exchange_oauth_code(
+                self.form.provider.value, self.form.code, self.form.redirectUri, self.form.codeVerifier
+            )
+        except ValueError as exc:
+            self.illegal_parameters(str(exc))
+            return
+        await self._link(user_id, identity)
 
-        self.set_audit_resource_id(provider.value)
-        self.operating_failed(f"{provider.value} 账号绑定尚未接入真实 OAuth 授权流程")
+    async def _link(self, user_id: int, identity: VerifiedOAuthIdentity) -> None:
+        provider = OAuthProviderEnum(self.form.provider.value)
+        user = await self.db.get(User, user_id, with_for_update=True)
+        if user is None or not user.is_active or identity.provider != provider:
+            self.forbidden("账号状态已变化，请重新登录")
+            return
+        existing = await self.db.scalar(
+            select(OAuthIdentity).where(OAuthIdentity.provider == provider, OAuthIdentity.subject == identity.subject)
+        )
+        linked = await self.db.scalar(
+            select(OAuthIdentity).where(OAuthIdentity.user_id == user_id, OAuthIdentity.provider == provider)
+        )
+        if existing and existing.user_id != user_id:
+            self.illegal_parameters("该第三方账号已绑定其他账号")
+            return
+        if linked and linked.subject != identity.subject:
+            self.illegal_parameters("请先解绑当前第三方账号")
+            return
+        binding = await self.db.scalar(
+            select(OAuthBinding).where(OAuthBinding.user_id == user_id, OAuthBinding.provider == provider)
+        )
+        if not binding:
+            binding = OAuthBinding(user_id=user_id, provider=provider)
+            self.db.add(binding)
+        now = datetime.now(UTC).replace(tzinfo=None)
+        if existing is None:
+            self.db.add(OAuthIdentity(
+                user_id=user_id, provider=provider.value, subject=identity.subject,
+                profile_email=identity.email, display_name=(identity.name or "")[:120] or None,
+                avatar_url=identity.picture, raw_claims=identity.raw_claims, linked_at=now, refreshed_at=now,
+            ))
+        binding.bound = True
+        binding.account_label = identity.email or identity.name or provider.value
+        binding.linked_at = existing.linked_at if existing else now
+        try:
+            await self.db.commit()
+        except IntegrityError:
+            await self.db.rollback()
+            self.illegal_parameters("绑定关系已变化，请刷新后重试")
+            return
+        _configure_uc_audit(self, user_id, f"绑定 {provider.value} 账号", AuditActionEnum.UPDATE)
+        self.operating_successfully(ListOAuthBindingsViewModel._build(provider, binding))
 
 
 class UnbindOAuthViewModel(BaseViewModel):
@@ -283,10 +340,12 @@ class UnbindOAuthViewModel(BaseViewModel):
     audit_enabled = True
 
     def __init__(
-        self, request: Request, db: AsyncSession, provider: OAuthProviderEnum, checker: PermissionChecker
+        self, request: Request, db: AsyncSession, provider: OAuthProviderEnum, checker: PermissionChecker,
+        form: UnbindOAuthForm | None = None,
     ) -> None:
         super().__init__(request=request)
         self.provider = provider
+        self.form = form
         self.checker = checker
         self.db = db
 
@@ -295,18 +354,33 @@ class UnbindOAuthViewModel(BaseViewModel):
         self.checker.require_auth()
         user_id = int(self.checker.user_id)
 
+        user = await self.db.get(User, user_id, with_for_update=True)
+        if user is None or not user.is_active:
+            self.forbidden("请重新登录")
+            return
         binding = await self.db.scalar(
             select(OAuthBinding).where(
                 OAuthBinding.user_id == user_id,
                 OAuthBinding.provider == self.provider,
             )
         )
-        if binding is None or not binding.bound:
+        identities = (await self.db.scalars(select(OAuthIdentity).where(OAuthIdentity.user_id == user_id))).all()
+        linked = [row for row in identities if row.provider == self.provider]
+        if not linked and (not binding or not binding.bound):
             self.nothing_changed()
             return
-
-        binding.bound = False
-        binding.account_label = None
+        if linked and len(linked) == len(identities):
+            password = self.form.password if self.form else ""
+            if not password or len(password.encode()) > 72 or not user.verify_password(password):
+                self.illegal_parameters("请验证登录密码，未设置密码时请先通过忘记密码设置")
+                return
+        await self.db.execute(delete(OAuthIdentity).where(
+            OAuthIdentity.user_id == user_id, OAuthIdentity.provider == self.provider
+        ))
+        if binding:
+            binding.bound = False
+            binding.account_label = None
+            binding.linked_at = None
         await self.db.commit()
 
         _configure_uc_audit(self, user_id, f"解绑 {self.provider.value} 账号", AuditActionEnum.UPDATE)
@@ -331,20 +405,21 @@ class ListSessionsViewModel(BaseViewModel):
                 .where(
                     UserSession.user_id == int(self.checker.user_id),
                     UserSession.active.is_(True),
+                    UserSession.last_active_at >= datetime.now(UTC).replace(tzinfo=None)
+                    - timedelta(days=get_settings().JWT_REFRESH_EXPIRE_DAYS),
                 )
-                .order_by(UserSession.current.desc(), UserSession.id.desc())
+                .order_by((UserSession.id == self.checker.session_id).desc(), UserSession.last_active_at.desc())
             )
         ).all()
         self.operating_successfully([self._build(s) for s in sessions])
 
-    @staticmethod
-    def _build(session: UserSession) -> UserSessionResponseData:
+    def _build(self, session: UserSession) -> UserSessionResponseData:
         return UserSessionResponseData(
             id=session.id,
             device=session.device,
             deviceKind=session.device_kind,
             location=session.location,
-            current=session.current,
+            current=session.id == self.checker.session_id,
             active=session.active,
             lastActiveAt=_iso_or_none(session.last_active_at),
         )
@@ -374,7 +449,7 @@ class LogoutSessionViewModel(BaseViewModel):
         if session is None or session.user_id != user_id:
             self.not_found("会话不存在")
             return
-        if session.current:
+        if session.id == self.checker.session_id:
             self.illegal_parameters("无法退出当前设备会话")
             return
         if not session.active:
@@ -406,12 +481,14 @@ class LogoutAllSessionsViewModel(BaseViewModel):
         self.checker.require_auth()
         user_id = int(self.checker.user_id)
 
+        await self.db.get(User, user_id, with_for_update=True)
+        await block_legacy_refresh(str(user_id))
         sessions = (
             await self.db.scalars(
                 select(UserSession).where(
                     UserSession.user_id == user_id,
                     UserSession.active.is_(True),
-                    UserSession.current.is_(False),
+                    UserSession.id != self.checker.session_id,
                 )
             )
         ).all()
@@ -463,13 +540,16 @@ class SetupTwoFactorViewModel(BaseViewModel):
         self.checker.require_auth()
         user_id = int(self.checker.user_id)
 
-        user = await self.db.get(User, user_id)
+        user = await self.db.get(User, user_id, with_for_update=True)
         if user is None:
             self.unauthorized()
             return
 
         secret = generate_secret()
         state = await _load_two_factor(self.db, user_id)
+        if state.get("totpEnabled"):
+            self.illegal_parameters("已开启两步验证，请先关闭后重新绑定")
+            return
         state["pendingSecretCipher"] = encrypt_text(secret)
         await _save_two_factor(self.db, user_id, state)
 
@@ -506,6 +586,7 @@ class UpdateTwoFactorViewModel(BaseViewModel):
         self.checker.require_auth()
         user_id = int(self.checker.user_id)
 
+        await self.db.get(User, user_id, with_for_update=True)
         state = await _load_two_factor(self.db, user_id)
         currently_enabled = bool(state.get("totpEnabled") and state.get("secretCipher"))
 
@@ -513,7 +594,7 @@ class UpdateTwoFactorViewModel(BaseViewModel):
             # 开启：用 setup 暂存的 pending secret 校验验证码，通过才转正。
             pending = decrypt_text(state.get("pendingSecretCipher"))
             if not pending:
-                self.illegal_parameters("请先获取绑定二维码（/user/two-factor/setup）")
+                self.illegal_parameters("请重新获取绑定密钥")
                 return
             if not verify_code(pending, self.form.totpCode or ""):
                 self.illegal_parameters("验证码错误或已过期，请重新输入")

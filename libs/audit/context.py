@@ -3,7 +3,7 @@
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 
-from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditStatusEnum
+from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum, AuditStatusEnum
 
 __all__ = (
     "AuditContext",
@@ -41,6 +41,8 @@ SENSITIVE_FIELDS = frozenset(
 
 @dataclass
 class AuditContext:
+    category: AuditCategoryEnum = AuditCategoryEnum.SYSTEM
+    message: str = ""
     action: AuditActionEnum | None = None
     resource: str | None = None
     resource_id: str | None = None

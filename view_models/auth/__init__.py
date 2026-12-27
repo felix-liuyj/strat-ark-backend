@@ -1,18 +1,20 @@
 """Authentication view models."""
 
+import hashlib
 import re
 import secrets
 from contextlib import suppress
 from datetime import UTC, datetime
 
 from fastapi import Request
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from configs import get_settings
 from forms.auth import (
     ChangePasswordForm,
     LoginForm,
+    LoginVerificationForm,
     OAuthExchangeForm,
     RefreshTokenForm,
     RegisterForm,
@@ -21,6 +23,7 @@ from forms.auth import (
     SendVerificationPurposeEnum,
     UpdateProfileForm,
 )
+from libs import redis_cache
 from libs.auth.jwt import (
     create_access_token,
     create_refresh_token,
@@ -28,28 +31,31 @@ from libs.auth.jwt import (
 )
 from libs.auth.permissions import PermissionChecker
 from libs.auth.session import (
-    is_refresh_jti_active,
+    block_legacy_refresh,
+    consume_refresh_jti,
     register_refresh_jti,
-    revoke_all_refresh_jtis,
-    revoke_refresh_jti,
 )
+from libs.crypto import decrypt_text
 from libs.ctrl.cloud.oss import AliCloudOssBucketController
 from libs.custom import render_template
 from libs.email import EmailController
 from libs.integrations.oauth_login import VerifiedOAuthIdentity, exchange_oauth_code
 from libs.response import ResponseStatusCodeEnum
 from libs.sso import AUTH_INVALID_MESSAGE
+from libs.totp import verify_code
 from libs.upload_rules import validate_oss_url
 from models.account import UserTypeEnum
 from models.oauth_identity import OAuthIdentity
 from models.user import User
-from models.user_center import OAuthBinding, OAuthProviderEnum
-from responses.auth import AuthTokenResponseData, UserProfileResponseData
+from models.user_center import OAuthBinding, OAuthProviderEnum, UserSession
+from responses.auth import AuthTokenResponseData, LoginChallengeData, UserProfileResponseData
 from view_models.common.base import BaseViewModel
+from view_models.user_center import _load_two_factor
 
 __all__ = (
     "ChangePasswordViewModel",
     "GetCurrentUserViewModel",
+    "LoginVerificationViewModel",
     "LoginViewModel",
     "LogoutViewModel",
     "OAuthExchangeViewModel",
@@ -87,20 +93,33 @@ def _build_user_profile(user: User) -> UserProfileResponseData:
     )
 
 
-async def _issue_session(user: User) -> AuthTokenResponseData:
-    """统一签发出口：邮箱密码 / 注册 / OAuth / 刷新都走这里。
-
-    access 短 TTL；refresh 携带 jti 并登记 Redis 白名单（rotation + 登出即时吊销的前提）。
-    """
+async def _issue_session(
+    user: User, db: AsyncSession, request: Request, session: UserSession | None = None
+) -> AuthTokenResponseData:
+    """登录创建设备会话，轮换时沿用原会话，凭据与设备同时生效。"""
+    if session is None:
+        agent = request.headers.get("user-agent", "").lower()
+        mobile = any(name in agent for name in ("mobile", "android", "iphone", "ipad"))
+        browser = next((name for name in ("Edge", "Firefox", "Chrome", "Safari") if name.lower() in agent), "Web")
+        session = UserSession(
+            user_id=user.id, device=browser, device_kind="mobile" if mobile else "desktop",
+            ip_address=request.client.host if request.client else None,
+        )
+        db.add(session)
+    session.last_active_at = datetime.now(UTC).replace(tzinfo=None)
+    await db.flush()
     access_token = create_access_token(
         user_id=str(user.id),
         user_type=user.user_type,
+        sid=session.id,
     )
     refresh_token, jti, ttl_seconds = create_refresh_token(
         user_id=str(user.id),
         user_type=user.user_type,
+        sid=session.id,
     )
     await register_refresh_jti(str(user.id), jti, ttl_seconds)
+    await db.commit()
     return AuthTokenResponseData(
         accessToken=access_token,
         refreshToken=refresh_token,
@@ -161,9 +180,12 @@ class SendVerificationCodeViewModel(BaseViewModel):
             logo_url=settings.brand_logo_url,
         )
 
+        attempt = secrets.token_urlsafe()
+        if not await redis_cache.set(limit_key, attempt, ex=self.OTP_RATE_LIMIT_SECONDS, nx=True):
+            _set_error_state(self, ResponseStatusCodeEnum.AUTH_VERIFICATION_CODE_RATE_LIMITED, "请稍后再获取验证码")
+            return
         try:
             await redis_cache.set(code_key, code, ex=self.OTP_EXPIRE_SECONDS)
-            await redis_cache.set(limit_key, "1", ex=self.OTP_RATE_LIMIT_SECONDS)
             controller = EmailController(
                 from_email=settings.SMTP_SENDER or settings.SMTP_USERNAME,
                 to_email=email,
@@ -176,7 +198,10 @@ class SendVerificationCodeViewModel(BaseViewModel):
                 raise RuntimeError("SMTP 发送返回失败")
         except Exception as exc:
             with suppress(Exception):
-                await redis_cache.delete(code_key, limit_key)
+                await redis_cache.eval(
+                    "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1], KEYS[2]) end",
+                    2, limit_key, code_key, attempt,
+                )
             logger.error("验证码邮件发送失败；已回滚验证码与限流状态")
             raise RuntimeError("验证码邮件发送失败，请稍后重试") from exc
 
@@ -220,8 +245,10 @@ class SendVerificationCodeViewModel(BaseViewModel):
                 )
                 return
 
-        await self._send_otp_email(email, purpose.value)
-        self.operating_successfully()
+        try:
+            await self._send_otp_email(email, purpose.value)
+        except RuntimeError:
+            self.operating_failed("验证码暂时无法发送，请稍后重试")
 
 
 class RegisterViewModel(BaseViewModel):
@@ -280,7 +307,68 @@ class RegisterViewModel(BaseViewModel):
         await self.db.commit()
         await self.db.refresh(user)
 
-        self.operating_successfully(await _issue_session(user))
+        await _complete_login(self, user, self.db)
+
+
+def _challenge_key(challenge: str) -> str:
+    # 仅保存随机挑战对应的用户，最多保留 3 分钟，单次消费。
+    return f"{get_settings().APP_ENV}:stratark:auth:challenge:{challenge}"
+
+
+def _login_stamp(user: User, state: dict) -> str:
+    return hashlib.sha256(f"{user.hashed_password}:{state.get('secretCipher')}".encode()).hexdigest()
+
+
+async def _complete_login(
+    vm: BaseViewModel, user: User, db: AsyncSession, identity: VerifiedOAuthIdentity | None = None
+) -> None:
+    state = await _load_two_factor(db, user.id)
+    if not state.get("totpEnabled"):
+        vm.operating_successfully(await _issue_session(user, db, vm.request))
+        return
+    challenge = secrets.token_urlsafe(32)
+    source = f"{identity.provider}:{identity.subject}" if identity else ":"
+    value = f"{user.id}:{_login_stamp(user, state)}:{source}"
+    await redis_cache.set(_challenge_key(challenge), value, ex=180)
+    vm.status_code = ResponseStatusCodeEnum.AUTH_VERIFICATION_REQUIRED
+    vm.data = LoginChallengeData(challenge=challenge)
+
+
+class LoginVerificationViewModel(BaseViewModel):
+    def __init__(self, request: Request, db: AsyncSession, form: LoginVerificationForm) -> None:
+        super().__init__(request=request)
+        self.db = db
+        self.form = form
+
+    async def before(self) -> None:
+        await super().before()
+        record = await redis_cache.getdel(_challenge_key(self.form.challenge))
+        if not record:
+            self.unauthorized("验证已过期，请重新登录")
+            return
+        user_id, stamp, provider, subject = record.split(":", 3)
+        user = await self.db.get(User, int(user_id), with_for_update=True)
+        if not user or not user.is_active:
+            self.unauthorized(AUTH_INVALID_MESSAGE)
+            return
+        state = await _load_two_factor(self.db, user.id)
+        if not secrets.compare_digest(stamp, _login_stamp(user, state)):
+            self.unauthorized(AUTH_INVALID_MESSAGE)
+            return
+        if provider and not await self.db.scalar(select(OAuthIdentity.id).where(
+            OAuthIdentity.user_id == user.id, OAuthIdentity.provider == provider, OAuthIdentity.subject == subject
+        )):
+            self.unauthorized(AUTH_INVALID_MESSAGE)
+            return
+        secret = decrypt_text(state.get("secretCipher"))
+        if not state.get("totpEnabled") or not secret or not verify_code(secret, self.form.totpCode):
+            self.unauthorized("验证码无效，请重新登录")
+            return
+        used = hashlib.sha256(f"{user.id}:{stamp}:{self.form.totpCode}".encode()).hexdigest()
+        if not await redis_cache.set(_challenge_key(f"used:{used}"), "1", nx=True, ex=90):
+            self.unauthorized("该验证码已使用，请等待下一个验证码后重新登录")
+            return
+        self.operating_successfully(await _issue_session(user, self.db, self.request))
 
 
 class LoginViewModel(BaseViewModel):
@@ -296,7 +384,7 @@ class LoginViewModel(BaseViewModel):
         email = self.form.email.strip().lower()
         password = self.form.password
 
-        user = await self.db.scalar(select(User).where(User.email == email))
+        user = await self.db.scalar(select(User).where(User.email == email).with_for_update())
         if user is None:
             _set_error_state(
                 self,
@@ -321,7 +409,7 @@ class LoginViewModel(BaseViewModel):
             )
             return
 
-        self.operating_successfully(await _issue_session(user))
+        await _complete_login(self, user, self.db)
 
 
 class OAuthExchangeViewModel(BaseViewModel):
@@ -343,7 +431,7 @@ class OAuthExchangeViewModel(BaseViewModel):
         await self._sync_binding(user, identity)
         await self.db.commit()
         await self.db.refresh(user)
-        self.operating_successfully(await _issue_session(user))
+        await _complete_login(self, user, self.db, identity)
 
     async def _exchange_identity(self) -> VerifiedOAuthIdentity | None:
         try:
@@ -376,14 +464,17 @@ class OAuthExchangeViewModel(BaseViewModel):
         if user is None or not user.is_active:
             self.unauthorized(AUTH_INVALID_MESSAGE)
             return None
+        if identity.provider == "microsoft" and row.raw_claims.get("tid") != identity.raw_claims.get("tid"):
+            self.unauthorized(AUTH_INVALID_MESSAGE)
+            return None
         self._refresh_oauth_identity(row, identity)
         self._refresh_user_profile(user, identity)
         return user
 
     async def _create_oauth_user(self, identity: VerifiedOAuthIdentity) -> User | None:
         email = _oauth_email(identity)
-        if not email:
-            self.illegal_parameters("第三方账号未返回可用邮箱")
+        if not email or not identity.email_verified:
+            self.illegal_parameters("请先通过邮箱注册，再从账号安全绑定第三方登录")
             return None
         if await self.db.scalar(select(User).where(User.email == email)) is not None:
             self.illegal_parameters("该邮箱已被其它登录方式使用，请先用原方式登录后绑定第三方账号")
@@ -399,7 +490,7 @@ class OAuthExchangeViewModel(BaseViewModel):
         user = User(
             email=email,
             display_name=_oauth_display_name(identity),
-            user_type=_resolve_registration_user_type(email),
+            user_type=UserTypeEnum.CLIENT,
             is_active=True,
             is_verified=identity.email_verified,
             avatar_url=identity.picture,
@@ -476,22 +567,27 @@ class RefreshTokenViewModel(BaseViewModel):
             self.unauthorized(AUTH_INVALID_MESSAGE)
             return
 
-        if not await is_refresh_jti_active(payload.user_id, payload.jti):
-            # 已被 rotation 消费 / 已登出 / 已吊销：拒绝并不再签发。
-            self.unauthorized(AUTH_INVALID_MESSAGE)
-            return
-
-        user = await self.db.get(User, int(payload.user_id))
+        user = await self.db.get(User, int(payload.user_id), with_for_update=True)
         if user is None or not user.is_active:
             self.unauthorized(AUTH_INVALID_MESSAGE)
             return
-
-        await revoke_refresh_jti(payload.user_id, payload.jti)
-        self.operating_successfully(await _issue_session(user))
+        session = None
+        if payload.sid is not None:
+            session = await self.db.get(UserSession, payload.sid, with_for_update=True)
+            if not session or session.user_id != user.id or not session.active:
+                self.unauthorized(AUTH_INVALID_MESSAGE)
+                return
+        elif (await _load_two_factor(self.db, user.id)).get("totpEnabled"):
+            self.unauthorized("请重新登录并完成两步验证")
+            return
+        if not await consume_refresh_jti(payload.user_id, payload.jti, legacy=payload.sid is None):
+            self.unauthorized(AUTH_INVALID_MESSAGE)
+            return
+        self.operating_successfully(await _issue_session(user, self.db, self.request, session))
 
 
 class LogoutViewModel(BaseViewModel):
-    """登出：吊销 refresh token 的 jti，使其立即失效（access 短 TTL 自然过期）。
+    """登出：同时关闭设备会话并吊销 refresh token。
 
     幂等：token 无效 / 已过期 / 已吊销均返回成功，不暴露 token 状态。
     """
@@ -505,7 +601,12 @@ class LogoutViewModel(BaseViewModel):
         await super().before()
         payload = decode_refresh_token(self.form.refreshToken)
         if payload is not None:
-            await revoke_refresh_jti(payload.user_id, payload.jti)
+            if payload.sid is not None:
+                await self.db.execute(update(UserSession).where(
+                    UserSession.id == payload.sid, UserSession.user_id == int(payload.user_id)
+                ).values(active=False))
+                await self.db.commit()
+            await consume_refresh_jti(payload.user_id, payload.jti, legacy=payload.sid is None)
         self.operating_successfully()
 
 
@@ -527,7 +628,7 @@ class ResetPasswordViewModel(BaseViewModel):
             self.illegal_parameters(f"密码长度不能少于 {_MIN_PASSWORD_LENGTH} 位")
             return
 
-        user = await self.db.scalar(select(User).where(User.email == email))
+        user = await self.db.scalar(select(User).where(User.email == email).with_for_update())
         if user is None:
             _set_error_state(
                 self,
@@ -545,8 +646,9 @@ class ResetPasswordViewModel(BaseViewModel):
             return
 
         user.set_password(new_password)
+        await self.db.execute(update(UserSession).where(UserSession.user_id == user.id).values(active=False))
+        await block_legacy_refresh(str(user.id))
         await self.db.commit()
-        await revoke_all_refresh_jtis(str(user.id))
         self.operating_successfully()
 
 
@@ -576,7 +678,7 @@ class ChangePasswordViewModel(BaseViewModel):
             self.illegal_parameters(f"密码长度不能少于 {_MIN_PASSWORD_LENGTH} 位")
             return
 
-        user = await self.db.get(User, int(self.checker.user_id))
+        user = await self.db.get(User, int(self.checker.user_id), with_for_update=True)
         if user is None:
             self.unauthorized(AUTH_INVALID_MESSAGE)
             return
@@ -590,6 +692,10 @@ class ChangePasswordViewModel(BaseViewModel):
             return
 
         user.set_password(new_password)
+        await self.db.execute(update(UserSession).where(
+            UserSession.user_id == user.id, UserSession.id != self.checker.session_id
+        ).values(active=False))
+        await block_legacy_refresh(str(user.id))
         await self.db.commit()
         self.operating_successfully()
 

@@ -88,6 +88,8 @@ class AuditLogService:
     @staticmethod
     async def log_from_context(context: AuditContext) -> None:
         await AuditLogService.log(
+            category=context.category,
+            message=context.message,
             action=context.action or AuditActionEnum.READ,
             resource=context.resource or "",
             resource_id=context.resource_id,

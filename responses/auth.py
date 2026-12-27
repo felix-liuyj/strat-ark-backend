@@ -7,6 +7,7 @@ from models.account import PlanEnum, UserTypeEnum
 
 __all__ = (
     "AuthTokenResponseData",
+    "LoginChallengeData",
     "UserProfileResponseData",
 )
 
@@ -20,6 +21,10 @@ class UserProfileResponseData(ApiResponseModel):
     isAdmin: bool = Field(..., description="是否管理员")
     isVerified: bool = Field(..., description="是否已验证邮箱")
     avatarUrl: str | None = Field(None, description="头像 URL")
+
+
+class LoginChallengeData(ApiResponseModel):
+    challenge: str = Field(..., description="三分钟内有效的一次性登录验证凭证")
 
 
 class AuthTokenResponseData(ApiResponseModel):

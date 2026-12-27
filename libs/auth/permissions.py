@@ -5,10 +5,15 @@ from functools import wraps
 from typing import Any
 
 from fastapi import Depends, Request
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from libs.auth.jwt import JWTPayload, decode_access_token
+from libs.ctrl.db.sqlalchemy import get_db
 from libs.sso import generate_forbidden_exception, generate_un_auth_exception
 from models.account import UserTypeEnum
+from models.user import User
+from models.user_center import UserSession
 
 __all__ = (
     "PermissionChecker",
@@ -44,6 +49,10 @@ class PermissionChecker:
         if not self.is_authenticated:
             raise generate_un_auth_exception()
 
+    @property
+    def session_id(self) -> int | None:
+        return self._jwt_payload.sid if self._jwt_payload else None
+
     def require_user_type(self, expected_user_type: UserTypeEnum) -> None:
         self.require_auth()
         if self.user_type != expected_user_type:
@@ -56,12 +65,25 @@ class PermissionChecker:
         return role in self._roles
 
 
-async def get_permission_checker(request: Request) -> PermissionChecker:
+async def get_permission_checker(request: Request, db: AsyncSession = Depends(get_db)) -> PermissionChecker:
     checker = PermissionChecker()
     auth_header = request.headers.get("Authorization")
     if auth_header and auth_header.startswith("Bearer "):
         token = auth_header.removeprefix("Bearer ").strip()
         await checker.load_from_token(token)
+        if checker.is_authenticated:
+            # 旧 access 无设备标识，要求客户端通过刷新换取关联会话。
+            if checker.session_id is None:
+                raise generate_un_auth_exception()
+            user_type = await db.scalar(
+                select(User.user_type).join(UserSession, UserSession.user_id == User.id).where(
+                    User.id == int(checker.user_id), User.is_active.is_(True),
+                    UserSession.id == checker.session_id, UserSession.active.is_(True),
+                )
+            )
+            if user_type is None:
+                raise generate_un_auth_exception()
+            checker.user_type = UserTypeEnum(user_type)
     return checker
 
 

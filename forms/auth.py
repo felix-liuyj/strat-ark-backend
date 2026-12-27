@@ -10,6 +10,7 @@ __all__ = (
     "ChangePasswordForm",
     "ForgotPasswordForm",
     "LoginForm",
+    "LoginVerificationForm",
     "OAuthExchangeForm",
     "OAuthLoginProviderEnum",
     "RefreshTokenForm",
@@ -46,11 +47,16 @@ class LoginForm(ApiFormModel):
     password: str = Body(..., embed=True, description="密码")
 
 
+class LoginVerificationForm(ApiFormModel):
+    challenge: str = Body(..., embed=True, pattern=r"^[A-Za-z0-9_-]{43}$", description="本次登录的验证凭证")
+    totpCode: str = Body(..., embed=True, pattern=r"^[0-9]{6}$", description="身份验证器验证码")
+
+
 class OAuthExchangeForm(ApiFormModel):
     provider: OAuthLoginProviderEnum = Body(..., embed=True, description="提供方：google / microsoft")
-    code: str = Body(..., embed=True, description="OAuth 授权码")
+    code: str = Body(..., embed=True, min_length=1, description="OAuth 授权码")
     redirectUri: str = Body(..., embed=True, description="前端回调地址")
-    codeVerifier: str = Body(..., embed=True, description="PKCE code_verifier")
+    codeVerifier: str = Body(..., embed=True, pattern=r"^[A-Za-z0-9._~-]{43,128}$", description="PKCE code_verifier")
 
 
 class ForgotPasswordForm(ApiFormModel):
