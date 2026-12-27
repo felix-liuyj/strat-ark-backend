@@ -21,12 +21,13 @@ __all__ = (
 class RiskMetricResponseData(ApiResponseModel):
     key: str = Field(..., description="指标键，如 daily_loss")
     label: str = Field(..., description="指标展示 i18n key")
-    current: float = Field(..., description="当前值")
+    current: float | None = Field(..., description="当前值")
     limit: float = Field(..., description="限额值")
     unit: str = Field(..., description="单位")
 
 
 class RiskOverviewResponseData(ApiResponseModel):
+    requiresTotp: bool = Field(False, description="修改规则是否需要身份验证器验证码")
     overallStatus: str = Field(..., description="总体风险状态，如 normal")
     pendingAlerts: int = Field(..., description="待处理告警数")
     metrics: list[RiskMetricResponseData] = Field(..., description="关键指标列表")

@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from forms.risk import (
     RiskEventCreateForm,
+    RiskEventResolveForm,
     RiskRuleCreateForm,
     RiskRulesBulkUpdateForm,
     RiskRuleUpdateForm,
@@ -24,6 +25,7 @@ from view_models.risk import (
     ListRiskEventsViewModel,
     ListRiskLevelsViewModel,
     ListRiskRulesViewModel,
+    ResolveRiskEventViewModel,
     RiskOverviewViewModel,
     UpdateRiskRulesBulkViewModel,
     UpdateRiskRuleViewModel,
@@ -98,8 +100,8 @@ async def create_risk_rule(
 @router.put(
     "/risk/rules/bulk",
     response_model=BaseResponseModel[list[RiskRuleResponseData]],
-    summary="批量下发风控规则",
-    description="前端「编辑风控规则」弹窗：一次提交六项阈值与三项过滤开关，全量覆盖后下发全部 Bot。",
+    summary="批量更新风控规则",
+    description="更新账户的六项阈值与三项过滤开关，保留自定义规则。",
     tags=["StratArk/风控中心"],
 )
 async def update_risk_rules_bulk(
@@ -157,3 +159,20 @@ async def create_risk_event(
     db: AsyncSession = Depends(get_db),
 ) -> BaseResponseModel:
     return await create_response(CreateRiskEventViewModel, request, db, form=form, checker=checker)
+
+
+@router.put(
+    "/risk/events/{event_id}/resolution",
+    response_model=BaseResponseModel[RiskEventResponseData],
+    tags=["风控中心"],
+    summary="记录风控处置结果",
+    description="确认本人的告警已处理，保留原有记录和首次处置结果。",
+)
+async def resolve_risk_event(
+    request: Request,
+    form: RiskEventResolveForm,
+    event_id: int = Path(..., gt=0, description="风控事件 ID"),
+    db: AsyncSession = Depends(get_db),
+    checker: PermissionChecker = Depends(get_permission_checker),
+) -> BaseResponseModel:
+    return await create_response(ResolveRiskEventViewModel, request, db, event_id=event_id, form=form, checker=checker)
