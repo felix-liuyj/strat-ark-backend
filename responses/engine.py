@@ -49,7 +49,7 @@ class EngineMonitorResponseData(ApiResponseModel):
     connected: bool = Field(..., description="serviceUrl 是否可达")
     serviceUrl: str = Field(..., description="引擎暴露的服务地址")
     latencyMs: float | None = Field(None, description="连接延迟（毫秒，不可达为空）")
-    queueDepth: int = Field(..., description="队列深度")
+    queueDepth: int | None = Field(..., description="队列深度")
     errorRate: str = Field(..., description="错误率")
     syncedAt: datetime = Field(..., description="数据同步时间")
     metrics: list[dict[str, str]] = Field(..., description="关键指标卡")

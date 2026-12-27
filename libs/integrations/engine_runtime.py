@@ -5,11 +5,11 @@ HTTP API**（``connection_config.serviceUrl``）做服务连接交互。监控�
 容器组 / 副本 / 主机资源等编排级概念。
 
 - 连接 / 运行状态：``test_connection`` 与 ``fetch_runtime_snapshot`` 用 httpx 探测引擎
-  serviceUrl（任意 HTTP 响应即视为在线并计时）；未配置 serviceUrl 或不可达时如实反映。
+  服务的健康端点；未配置 serviceUrl 或不可达时如实反映。
 - 运营指标 / 依赖 / 日志：仅返回引擎真实暴露的数据；当前未约定端点时返回空集合。
 - 运维操作（reload / stop 等）映射到引擎暴露的控制 API；缺少端点时返回失败。
 
-函数保持同步签名（调用方在 async ``before()`` 内同步调用），内部用 ``httpx.Client``。
+函数保持同步签名（调用方在线程中执行网络操作），内部用 ``httpx.Client``。
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ class EngineRuntimeSnapshot:
     connected: bool
     service_url: str
     latency_ms: float | None
-    queue_depth: int
+    queue_depth: int | None
     error_rate: str
     synced_at: datetime
     metrics: list[dict[str, str]] = field(default_factory=list)
@@ -87,18 +87,35 @@ class EngineOpResult:
     executed_at: datetime
 
 
+def _status(response: httpx.Response) -> dict:
+    if response.status_code != 200:
+        return {}
+    try:
+        data = response.json()
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 def _probe_service(service_url: str) -> tuple[bool, float | None]:
-    """探测引擎暴露的 HTTP 服务是否可达（任意 HTTP 响应即视为在线），返回 (可达, 毫秒延迟)。"""
-    url = service_url.strip()
+    """只按健康端点的明确回复判断服务可用性，不推断托管机器人状态。"""
+    url = service_url.strip().rstrip("/")
     if not url:
         return False, None
+    if not url.endswith(("/health", "/healthz", "/ping", "/ready")):
+        url += "/health"
     try:
         started = time.monotonic()
         with httpx.Client(timeout=_HTTP_TIMEOUT) as client:
-            client.get(url)
-        return True, round((time.monotonic() - started) * 1000, 1)
-    except Exception as exc:
-        logger.warning(f"engine_runtime probe failed for {url}: {exc}")
+            data = _status(client.get(url))
+        status = str(data.get("status", "")).lower()
+        healthy = status in {"ok", "healthy", "ready", "pong", "running"} if status else (
+            data.get("ok") is True or data.get("healthy") is True
+        )
+        healthy = healthy and data.get("ok") is not False and data.get("healthy") is not False and not data.get("error")
+        return bool(healthy), round((time.monotonic() - started) * 1000, 1)
+    except httpx.HTTPError as exc:
+        logger.warning(f"engine_runtime probe failed: {type(exc).__name__}")
         return False, None
 
 
@@ -130,13 +147,35 @@ def _post_control(
     try:
         with httpx.Client(timeout=_HTTP_TIMEOUT) as client:
             response = client.post(_control_url(service_url, path), headers=_headers(token))
-        if response.is_success:
-            return _build_op_result(engine_key, operation, "running", "控制指令已下发", ok=True)
-        message = f"控制端点返回 HTTP {response.status_code}"
-        return _build_op_result(engine_key, operation, "degraded", message, ok=False)
-    except Exception as exc:
-        logger.warning(f"engine_runtime control failed for {engine_key}/{operation}: {exc}")
-        return _build_op_result(engine_key, operation, "degraded", f"控制端点不可达：{exc}", ok=False)
+            if not response.is_success:
+                return _build_op_result(engine_key, operation, "degraded", "控制请求未成功，请核对服务状态", ok=False)
+            data = _status(response)
+            if data.get("ok") is False or data.get("success") is False or data.get("error"):
+                return _build_op_result(engine_key, operation, "degraded", "引擎未接受该操作，请核对服务状态", ok=False)
+            if operation == "emergency_stop" and path == "/api/v1/stop":
+                state = _status(client.get(_control_url(service_url, "/api/v1/show_config"), headers=_headers(token)))
+                if state.get("state") == "stopped":
+                    return _build_op_result(engine_key, operation, "stopped", "目标实例已确认停止交易")
+            elif _confirmed(operation, data):
+                status = "stopped" if operation == "emergency_stop" else "unknown"
+                return _build_op_result(engine_key, operation, status, "引擎已确认本次操作完成")
+        return _unconfirmed(engine_key, operation)
+    except httpx.HTTPError as exc:
+        logger.warning(f"engine_runtime control failed for {engine_key}/{operation}: {type(exc).__name__}")
+        return _unconfirmed(engine_key, operation)
+
+
+def _confirmed(operation: str, data: dict) -> bool:
+    if data.get("operation", operation) != operation:
+        return False
+    status = str(data.get("status", "")).lower()
+    if operation == "emergency_stop":
+        return (not status or status in {"stopped", "success", "completed"}) and data.get("state", status) == "stopped"
+    return status in {"completed", "success"} and data.get("operation") == operation
+
+
+def _unconfirmed(engine_key: str, operation: str) -> EngineOpResult:
+    return _build_op_result(engine_key, operation, "unknown", "操作结果未确认，请先核对引擎状态，勿重复操作", ok=False)
 
 
 # ============================ 监控读取（连接 / 状态经 serviceUrl 探活） ============================
@@ -162,7 +201,7 @@ def fetch_runtime_snapshot(engine_key: str, service_url: str = "") -> EngineRunt
         connected=connected,
         service_url=url,
         latency_ms=latency_ms,
-        queue_depth=0,
+        queue_depth=None,
         error_rate="",
         synced_at=datetime.now(UTC),
         metrics=[],
@@ -188,13 +227,13 @@ def test_connection(engine_key: str, service_url: str) -> EngineOpResult:
     """测试引擎服务连接：GET 引擎暴露的 serviceUrl，任意 HTTP 响应即视为在线并计时。"""
     if not service_url.strip():
         return _build_op_result(
-            engine_key, "test_connection", "unknown", "未配置服务地址（connection_config.serviceUrl）", ok=False
+            engine_key, "test_connection", "unknown", "未配置服务地址", ok=False
         )
     reachable, latency = _probe_service(service_url)
     if reachable:
         message = f"连接正常 · {latency}ms" if latency is not None else "连接正常"
         return _build_op_result(engine_key, "test_connection", "running", message, ok=True)
-    return _build_op_result(engine_key, "test_connection", "degraded", "服务不可达", ok=False)
+    return _build_op_result(engine_key, "test_connection", "degraded", "未通过健康检查，请检查服务配置", ok=False)
 
 
 # 以下运维操作映射到引擎暴露的控制 API（freqtrade /api/v1/* 或管理员配置的控制端点）。

@@ -4,7 +4,9 @@
 运维操作执行（engine_ops 记录 + 危险操作写平台审计）、运维流水查询。
 """
 
+import asyncio
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import Request
 from sqlalchemy import select
@@ -62,6 +64,16 @@ def _service_url(config: dict[str, Any] | None) -> str:
     """引擎服务探活地址：常规引擎取 serviceUrl，编排模式（freqtrade）取 orchestratorUrl。"""
     cfg = config or {}
     return str(cfg.get("serviceUrl") or cfg.get("orchestratorUrl") or "")
+
+
+def _display_url(url: str) -> str:
+    try:
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return ""
+        return f"{parsed.scheme}://{parsed.netloc.rsplit('@', 1)[-1]}"
+    except ValueError:
+        return ""
 
 
 def _service_token(config: dict[str, Any] | None) -> str:
@@ -186,7 +198,7 @@ class GetEngineMonitorViewModel(_AdminEngineViewModel):
         key = str(self.engine_kind)
         # 引擎经服务连接交互：运行状态由连接配置的服务地址（编排模式为编排器地址）探活派生。
         service_url = _service_url(_runtime_config(engine.connection_config))
-        snapshot = engine_runtime.fetch_runtime_snapshot(key, service_url)
+        snapshot = await asyncio.to_thread(engine_runtime.fetch_runtime_snapshot, key, service_url)
         deps = engine_runtime.fetch_dependencies(key)
         logs = engine_runtime.fetch_logs(key, level=self.log_level)
 
@@ -195,7 +207,7 @@ class GetEngineMonitorViewModel(_AdminEngineViewModel):
                 engineKind=self.engine_kind,
                 runtimeStatus=snapshot.runtime_status,
                 connected=snapshot.connected,
-                serviceUrl=snapshot.service_url,
+                serviceUrl=_display_url(snapshot.service_url),
                 latencyMs=snapshot.latency_ms,
                 queueDepth=snapshot.queue_depth,
                 errorRate=snapshot.error_rate,
@@ -337,10 +349,11 @@ def _dispatch_op(
 ) -> engine_runtime.EngineOpResult:
     service_url = _service_url(config)
     token = _service_token(config)
+    direct = engine_key == "freqtrade" and bool(config.get("serviceUrl"))
     if op_type == EngineOpTypeEnum.RESTART:
         return engine_runtime.trigger_restart(engine_key, service_url, token, _control_path(config, "restartPath"))
     if op_type == EngineOpTypeEnum.RELOAD:
-        path = _control_path(config, "reloadPath", "/api/v1/reload_config")
+        path = _control_path(config, "reloadPath", "/api/v1/reload_config" if direct else "")
         return engine_runtime.reload_engine(engine_key, service_url, token, path)
     if op_type == EngineOpTypeEnum.DRAIN:
         return engine_runtime.drain_engine(engine_key, service_url, token, _control_path(config, "drainPath"))
@@ -348,7 +361,7 @@ def _dispatch_op(
         path = _control_path(config, "clearQueuePath")
         return engine_runtime.clear_queue_engine(engine_key, service_url, token, path)
     if op_type == EngineOpTypeEnum.EMERGENCY_STOP:
-        path = _control_path(config, "stopPath", "/api/v1/stop")
+        path = _control_path(config, "stopPath", "/api/v1/stop" if direct else "")
         return engine_runtime.emergency_stop_engine(engine_key, service_url, token, path)
     if op_type == EngineOpTypeEnum.TEAR_DOWN:
         return engine_runtime.tear_down_engine(engine_key, service_url, token, _control_path(config, "tearDownPath"))
@@ -381,10 +394,10 @@ class ExecuteEngineOpViewModel(_AdminEngineViewModel):
         engine = await self._get_or_create_engine(self.engine_kind)
         runtime_config = _runtime_config(engine.connection_config)
         service_url = _service_url(runtime_config)
-        result = _dispatch_op(op_type, str(self.engine_kind), runtime_config)
+        result = await asyncio.to_thread(_dispatch_op, op_type, str(self.engine_kind), runtime_config)
 
         detail: dict[str, Any] = {
-            "serviceUrl": service_url,
+            "serviceUrl": _display_url(service_url),
             "operation": result.operation,
             "runtimeStatus": result.runtime_status,
             "executedAt": result.executed_at.isoformat(),
@@ -401,11 +414,8 @@ class ExecuteEngineOpViewModel(_AdminEngineViewModel):
             detail=detail,
             error_message=None if result.ok else result.message,
         )
-        # 紧急停机 / 销毁重建：同步引擎主记录状态。
-        if op_type == EngineOpTypeEnum.EMERGENCY_STOP and result.ok:
+        if op_type == EngineOpTypeEnum.EMERGENCY_STOP and result.ok and result.runtime_status == "stopped":
             engine.status = EngineStatusEnum.STOPPED
-        elif op_type == EngineOpTypeEnum.TEAR_DOWN and result.ok:
-            engine.status = EngineStatusEnum.DEPLOYING
 
         self.db.add(op)
         await self.db.commit()
