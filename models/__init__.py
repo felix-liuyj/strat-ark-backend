@@ -31,6 +31,7 @@ from models.notification import (
     ChannelKindEnum,
     Notification,
     NotificationChannel,
+    NotificationDigest,
     NotificationSubscription,
     NotificationTypeEnum,
 )
@@ -118,6 +119,7 @@ __all__ = (
     "MarketWatchlistItem",
     "Notification",
     "NotificationChannel",
+    "NotificationDigest",
     "NotificationSubscription",
     "NotificationTypeEnum",
     "OAuthBinding",

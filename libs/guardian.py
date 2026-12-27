@@ -20,6 +20,7 @@ from libs.crypto import decrypt_text
 from libs.integrations import freqtrade as freqtrade_service
 from libs.integrations.freqtrade import FreqtradeUnavailableError
 from libs.logger import logger
+from libs.notification_digest import run_digests
 from models.bot import Bot, BotStatusEnum
 from models.engine import EngineKindEnum, get_engine_connection_config
 from models.risk import RiskEvent, RiskEventLevelEnum, RiskRuleScopeEnum, RiskRuleTypeEnum
@@ -137,13 +138,19 @@ async def _reconcile_once() -> None:
 
 
 async def _loop() -> None:
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(_guard_bots())
+        tasks.create_task(run_digests())
+
+
+async def _guard_bots() -> None:
     while True:
         try:
             await _reconcile_once()
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            logger.error(f"guardian 轮询异常: {exc}")
+            logger.error("guardian 轮询异常 error=%s", type(exc).__name__)
         await asyncio.sleep(_GUARD_INTERVAL_SECONDS)
 
 

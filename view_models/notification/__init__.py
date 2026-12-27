@@ -75,6 +75,16 @@ def _safe_subtitle(kind: ChannelKindEnum, subtitle: str, config: dict[str, objec
     return "notif.chConfigured" if has_private_url else "notif.chUnbound"
 
 
+async def _channel_error(db: AsyncSession, owner: int, kind: str, config: dict[str, object]) -> str | None:
+    if error := notifier.validate_config(kind, config):
+        return error
+    if kind == ChannelKindEnum.EMAIL:
+        user = await db.get(User, owner)
+        if not user or not user.is_verified or user.email.casefold() != str(config["inbox"]).strip().casefold():
+            return "请使用本账号已验证的邮箱"
+    return None
+
+
 def _build_notification(item: Notification) -> NotificationResponseData:
     return NotificationResponseData(
         id=item.id,
@@ -289,7 +299,9 @@ class CreateNotificationChannelViewModel(BaseViewModel):
             self.illegal_parameters("该渠道类型已配置，请直接编辑")
             return
 
-        if self.form.isEnabled and (error := notifier.validate_config(self.form.channelKind, self.form.config)):
+        if self.form.isEnabled and (
+            error := await _channel_error(self.db, user_id, self.form.channelKind, self.form.config)
+        ):
             self.illegal_parameters(error)
             return
         stored_config = merge_sensitive_config({}, self.form.config, NOTIFICATION_SENSITIVE_CONFIG_KEYS)
@@ -344,7 +356,9 @@ class UpdateNotificationChannelViewModel(BaseViewModel):
                 channel.config or {}, self.form.config, NOTIFICATION_SENSITIVE_CONFIG_KEYS
             )
         plain_config = decrypt_sensitive_config(channel.config or {}, NOTIFICATION_SENSITIVE_CONFIG_KEYS)
-        if channel.is_enabled and (error := notifier.validate_config(channel.channel_kind, plain_config)):
+        if channel.is_enabled and (
+            error := await _channel_error(self.db, channel.user_id, channel.channel_kind, plain_config)
+        ):
             self.illegal_parameters(error)
             return
         if self.form.subtitle is not None:

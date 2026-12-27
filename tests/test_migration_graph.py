@@ -13,8 +13,8 @@ class MigrationGraphTest(unittest.TestCase):
         revision_ids = [revision.revision for revision in revisions]
 
         self.assertEqual(len(revision_ids), len(set(revision_ids)))
-        self.assertEqual(["0005"], script.get_heads())
-        self.assertEqual(["0005", "0004", "0003", "0002", "0001"], revision_ids)
+        self.assertEqual(["0006"], script.get_heads())
+        self.assertEqual(["0006", "0005", "0004", "0003", "0002", "0001"], revision_ids)
 
 
 if __name__ == "__main__":

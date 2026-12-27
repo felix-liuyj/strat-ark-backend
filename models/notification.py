@@ -1,15 +1,16 @@
 """通知与通知渠道 ORM 模型。
 
-包含三类数据：
+- ``NotificationDigest`` 邮件摘要批次和投递状态。
 - ``Notification`` 通知信息流（每用户的站内通知，可标记已读）。
 - ``NotificationChannel`` 渠道配置（每用户每渠道类型一条，含按类型不同的 JSON 配置）。
 - ``NotificationSubscription`` 事件 × 渠道订阅矩阵（每用户对某事件类型在某渠道上的开关）。
 """
 
+from datetime import datetime
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import JSON, Boolean, ForeignKey, Integer, String, UniqueConstraint
+from sqlalchemy import JSON, Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from libs.ctrl.db.sqlalchemy import Base, TimestampMixin
@@ -18,6 +19,7 @@ __all__ = (
     "ChannelKindEnum",
     "Notification",
     "NotificationChannel",
+    "NotificationDigest",
     "NotificationSubscription",
     "NotificationTypeEnum",
 )
@@ -108,3 +110,16 @@ class NotificationSubscription(Base, TimestampMixin):
     event_key: Mapped[str] = mapped_column(String(60), nullable=False)
     channel_kind: Mapped[ChannelKindEnum] = mapped_column(String(20), nullable=False)
     is_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+
+class NotificationDigest(Base, TimestampMixin):
+    """按邮件渠道和计划时间聚合数量，不保存邮件地址和消息正文。"""
+
+    __tablename__ = "notification_digests"
+    __table_args__ = (UniqueConstraint("channel_id", "due_at", name="uq_notification_digest_due"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    channel_id: Mapped[int] = mapped_column(ForeignKey("notification_channels.id", ondelete="CASCADE"), index=True)
+    due_at: Mapped[datetime] = mapped_column(DateTime, index=True)
+    counts: Mapped[dict[str, int]] = mapped_column(JSON, default=dict)
+    state: Mapped[str] = mapped_column(String(16), index=True, default="pending", server_default="pending")

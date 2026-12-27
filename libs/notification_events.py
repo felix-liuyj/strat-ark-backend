@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from libs.ctrl.db.sqlalchemy import new_async_session
 from libs.integrations import notifier
 from libs.logger import logger
+from libs.notification_digest import enqueue_email
 from libs.secure_config import NOTIFICATION_SENSITIVE_CONFIG_KEYS, decrypt_sensitive_config
 from models.notification import (
     ChannelKindEnum,
@@ -55,7 +56,10 @@ async def _targets(db: AsyncSession, user_id: int, event: str) -> tuple[bool, li
             enabled.add(item.channel_kind)
         else:
             enabled.discard(item.channel_kind)
-    channels = await db.scalars(select(NotificationChannel).where(NotificationChannel.user_id == user_id))
+    channels = await db.scalars(
+        select(NotificationChannel).where(NotificationChannel.user_id == user_id).order_by(NotificationChannel.id)
+        .with_for_update()
+    )
     web = "web" in enabled
     external = []
     for channel in channels.all():
@@ -100,6 +104,7 @@ async def _publish(db: AsyncSession, user_id: int, event: str, resource: str, re
                 resource_id=str(resource_id),
             )
         )
+    external = [item for item in external if not await enqueue_email(db, item, event)]
     await db.commit()
     results = await asyncio.gather(*(_send(item, title, email) for item in external), return_exceptions=True)
     failures = [str(item.channel_kind) for item, ok in zip(external, results, strict=True) if ok is not True]

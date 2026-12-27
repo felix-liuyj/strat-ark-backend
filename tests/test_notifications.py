@@ -14,8 +14,9 @@ from forms.notification import NotificationChannelTestForm
 from libs.auth.permissions import PermissionChecker
 from libs.ctrl.db.sqlalchemy import Base
 from libs.integrations import notifier
+from libs.notification_digest import _next_due, process_due
 from libs.notification_events import _publish
-from models.notification import Notification, NotificationChannel, NotificationSubscription
+from models.notification import Notification, NotificationChannel, NotificationDigest, NotificationSubscription
 from models.user import User
 from view_models.dashboard import _count_notifications
 from view_models.navigation import _build_counts
@@ -24,6 +25,7 @@ from view_models.notification import (
     MarkAllNotificationsReadViewModel,
     MarkNotificationReadViewModel,
     SendChannelTestViewModel,
+    _channel_error,
 )
 
 
@@ -124,6 +126,49 @@ class NotificationTests(unittest.IsolatedAsyncioTestCase):
             result = await notifier.send_test("webhook", {"url": "https://example.invalid/test"})
         self.assertFalse(result.ok)
         self.assertEqual(self.send.call_count, 2)
+
+    async def test_scheduled_digest_aggregates_only_subscribed_events_once(self) -> None:
+        now = datetime(2026, 12, 27, 10)
+        due = datetime(2026, 12, 28, 9)
+        self.assertEqual(_next_due(now, "weekly", "09:00"), due)
+        self.assertEqual(_next_due(due, "weekly", "09:00"), due + timedelta(days=7))
+        self.assertEqual(_next_due(due, "daily", "09:00"), due + timedelta(days=1))
+        config = {"frequency": "daily", "digestTime": "09:00", "inbox": "one@example.invalid"}
+        self.assertIsNotNone(notifier.validate_config("email", config | {"digestTime": "24:00"}))
+        self.session.get(User, 1).is_verified = True
+        self.assertIsNone(await _channel_error(self.db, 1, "email", config))
+        other = config | {"inbox": "other@example.invalid"}
+        self.assertIsNotNone(await _channel_error(self.db, 1, "email", other))
+        self.session.add(NotificationChannel(user_id=1, channel_kind="email", is_enabled=True, config=config))
+        self.session.commit()
+        with patch("libs.notification_digest._now", return_value=now), patch.object(notifier, "dispatch") as send:
+            for event in ("bot_lifecycle", "api_key", "api_key"):
+                await _publish(self.db, 1, event, "bot", 1, "仅站内可见")
+            send.assert_not_called()
+            self.assertFalse(await process_due(self.db, now))
+            self.session.add(
+                NotificationSubscription(user_id=1, channel_kind="email", event_key="bot_lifecycle", is_enabled=False)
+            )
+            self.session.commit()
+            send.return_value = notifier.ChannelSendResult.accepted("email", "已受理")
+            self.assertTrue(await process_due(self.db, due))
+            self.assertFalse(await process_due(self.db, due))
+            send.assert_awaited_once_with("email", config, "每日通知摘要", "交易账户连接异常 2 条", config["inbox"])
+        self.assertEqual(self.session.scalar(select(NotificationDigest)).state, "accepted")
+
+    async def test_unconfirmed_digest_does_not_resend(self) -> None:
+        config = {"frequency": "weekly", "inbox": "one@example.invalid"}
+        self.session.get(User, 1).is_verified = True
+        self.session.add(NotificationChannel(user_id=1, channel_kind="email", is_enabled=True, config=config))
+        self.session.commit()
+        with patch.object(notifier, "dispatch") as send:
+            await _publish(self.db, 1, "api_key", "exchange", 1, "检查连接")
+            send.return_value.ok = False
+            now = datetime.now(UTC).replace(tzinfo=None) + timedelta(days=8)
+            self.assertTrue(await process_due(self.db, now))
+            self.assertFalse(await process_due(self.db, now))
+            send.assert_awaited_once()
+        self.assertEqual(self.session.scalar(select(NotificationDigest)).state, "unconfirmed")
 
     async def test_verified_email_only(self) -> None:
         addr = "one@example.invalid"

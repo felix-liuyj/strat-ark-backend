@@ -11,6 +11,7 @@ import base64
 import hashlib
 import hmac
 import ipaddress
+import re
 import socket
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -79,6 +80,13 @@ def validate_config(channel_type: str, config: dict[str, object]) -> str | None:
     """校验渠道配置完整性，返回缺失字段提示；完整则返回 None。"""
     if channel_type in ("sms", "apppush") or channel_type not in _REQUIRED_CONFIG_FIELDS:
         return "尚未连接发送服务，请选择其他渠道"
+    if channel_type == "email":
+        frequency = config.get("frequency", "realtime")
+        if frequency not in ("realtime", "daily", "weekly"):
+            return "请选择发送频率"
+        scheduled = str(config.get("digestTime", "09:00"))
+        if frequency != "realtime" and not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", scheduled):
+            return "请选择有效的摘要时间"
     if channel_type == "web":
         if config.get("retention", "forever") not in ("30d", "90d", "forever"):
             return "请选择通知显示时长"
