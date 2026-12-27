@@ -5,6 +5,7 @@
 libs.integrations.exchange。历史占位密文（enc::N）解密失败时提示重新录入，不回退演示数据。
 """
 
+import asyncio
 from datetime import UTC, datetime
 
 from fastapi import Request
@@ -17,16 +18,20 @@ from forms.exchange import (
     ExchangeConnectionTestForm,
 )
 from libs.auth.permissions import PermissionChecker
-from libs.crypto import decrypt_text, encrypt_text
+from libs.crypto import decrypt_text
+from libs.exchange_accounts import apply_permissions, decrypt_credentials, set_credentials
 from libs.integrations import exchange as exchange_service
 from libs.integrations.exchange import ExchangeCredentialsError, ExchangeRequestError
+from libs.integrations.freqtrade import FreqtradeUnavailableError, get_instance
 from libs.notification_events import notify
-from models.bot import Bot
+from models.audit_log import ActorTypeEnum, AuditActionEnum, AuditCategoryEnum
+from models.bot import Bot, BotStatusEnum
 from models.exchange import (
     ExchangeAccount,
     ExchangePermissionEnum,
     ExchangeStatusEnum,
 )
+from models.user import User
 from responses.exchange import (
     ExchangeAccountResponseData,
     ExchangeBalanceResponseData,
@@ -34,6 +39,7 @@ from responses.exchange import (
     ExchangePermissionResponseData,
     ExchangeSecurityCheckResponseData,
 )
+from view_models.bots import _instance_ref, _load_orchestrator
 from view_models.common.base import BaseViewModel
 
 __all__ = (
@@ -55,26 +61,11 @@ _PERMISSION_LABELS: dict[ExchangePermissionEnum, str] = {
 }
 
 
-def _mask_api_key(api_key: str) -> str:
-    """生成 API Key 掩码（仅保留尾 4 位），用于回显，明文密文分开存。"""
-    tail = api_key.strip()[-4:] if len(api_key.strip()) >= 4 else api_key.strip()
-    return f"····{tail}"
-
-
 _CREDENTIALS_UNAVAILABLE = "凭证不可用（历史版本保存的账户无法解密），请编辑账户重新录入 API Key 与 Secret"
 
 
-def _decrypt_credentials(account: ExchangeAccount) -> tuple[str, str] | None:
-    """解密已保存账户的明文凭证；历史占位密文 / 密钥不匹配返回 None。"""
-    api_key = decrypt_text(account.api_key_cipher)
-    api_secret = decrypt_text(account.api_secret_cipher)
-    if not api_key or not api_secret:
-        return None
-    return api_key, api_secret
-
-
 def _format_usdt(amount: float) -> str:
-    return f"{amount:,.0f} USDT"
+    return f"{amount:,.2f} USDT"
 
 
 def _build_checks(account: ExchangeAccount) -> list[ExchangeSecurityCheckResponseData]:
@@ -91,13 +82,20 @@ def _build_checks(account: ExchangeAccount) -> list[ExchangeSecurityCheckRespons
         ),
         ExchangeSecurityCheckResponseData(
             key="tradeOnly",
-            label="exchanges.checkTradeOnly" if account.trade_only else "exchanges.checkTooWide",
-            passed=account.trade_only,
+            label=(
+                "exchanges.permReadOnly"
+                if account.permission == ExchangePermissionEnum.READ_ONLY
+                else "exchanges.checkTradeOnly"
+                if account.trade_only
+                else "exchanges.checkTooWide"
+            ),
+            passed=account.trade_only or account.permission == ExchangePermissionEnum.READ_ONLY,
         ),
     ]
 
 
 def _build_account_data(account: ExchangeAccount) -> ExchangeAccountResponseData:
+    synced = account.last_synced_at if "T" in (account.last_synced_at or "") else None
     return ExchangeAccountResponseData(
         id=account.id,
         name=account.name,
@@ -108,11 +106,28 @@ def _build_account_data(account: ExchangeAccount) -> ExchangeAccountResponseData
         apiKeyMask=account.api_key_mask,
         ipWhitelist=account.ip_whitelist,
         isDefault=account.is_default,
-        balanceUsdt=account.balance_usdt,
-        balanceLabel=_format_usdt(account.balance_usdt),
-        lastSyncedAt=account.last_synced_at,
+        balanceUsdt=account.balance_usdt if synced else 0,
+        balanceLabel=_format_usdt(account.balance_usdt) if synced else "—",
+        lastSyncedAt=synced,
         checks=_build_checks(account),
     )
+
+
+async def _can_rotate(db: AsyncSession, account: ExchangeAccount) -> bool:
+    bots = await db.scalars(select(Bot).where(Bot.exchange_account_id == account.id))
+    for bot in bots:
+        if bot.user_id != account.user_id or bot.status != BotStatusEnum.STOPPED:
+            return False
+        if bot.container_ref:
+            if bot.container_ref != _instance_ref(bot):
+                return False
+            try:
+                info = await get_instance(await _load_orchestrator(db), bot.container_ref)
+            except FreqtradeUnavailableError:
+                return False
+            if info and (info.ref != bot.container_ref or info.status not in {"exited", "created"}):
+                return False
+    return True
 
 
 class _AuthedExchangeViewModel(BaseViewModel):
@@ -123,11 +138,34 @@ class _AuthedExchangeViewModel(BaseViewModel):
         self.db = db
         self.checker = checker
 
+    async def before(self) -> None:
+        await super().before()
+        if self._audit_context:
+            self._audit_context.actor_id = self.checker.user_id
+            self._audit_context.actor_type = ActorTypeEnum.USER
+            self._audit_context.category = AuditCategoryEnum.EXCHANGE
+
+    async def _duplicate_key(self, account: ExchangeAccount, key: str) -> bool:
+        statement = select(ExchangeAccount.api_key_cipher).where(
+            ExchangeAccount.user_id == account.user_id,
+            ExchangeAccount.provider == account.provider,
+            ExchangeAccount.id != account.id,
+        )
+        return any(decrypt_text(value) == key.strip() for value in await self.db.scalars(statement))
+
     async def _load_owned_account(self, account_id: int) -> ExchangeAccount | None:
         """加载当前用户名下的交易所账户，越权或不存在返回 None。"""
-        account = await self.db.get(ExchangeAccount, account_id)
+        writing = self.request.method != "GET"
+        if writing:
+            await self.db.scalar(select(User.id).where(User.id == int(self.checker.user_id)).with_for_update())
+        statement = select(ExchangeAccount).where(
+            ExchangeAccount.id == account_id,
+            ExchangeAccount.user_id == int(self.checker.user_id),
+        )
+        account = await self.db.scalar(statement.with_for_update() if writing else statement)
         if account is None or account.user_id != int(self.checker.user_id):
             return None
+        self.set_audit_resource_id(str(account.id))
         return account
 
 
@@ -148,6 +186,10 @@ class ListExchangeAccountsViewModel(_AuthedExchangeViewModel):
 
 class CreateExchangeAccountViewModel(_AuthedExchangeViewModel):
     """添加交易所账户（API Key 加密存储 + 连接测试回填安全检查）。"""
+
+    audit_enabled = True
+    audit_resource = "exchange"
+    audit_action = AuditActionEnum.CREATE
 
     def __init__(
         self,
@@ -171,46 +213,27 @@ class CreateExchangeAccountViewModel(_AuthedExchangeViewModel):
             self.illegal_parameters("API Key 与 Secret 不能为空")
             return
 
-        # 真实连接测试 + 权限探测：凭证无效则拒绝保存（无回退）。
+        user_id = int(self.checker.user_id)
+        account = ExchangeAccount(
+            user_id=user_id,
+            name=name,
+            provider=self.form.provider,
+            ip_whitelist=(self.form.ipWhitelist or "").strip(),
+        )
         try:
-            connection = exchange_service.test_connection(
-                self.form.provider.value, self.form.apiKey, self.form.apiSecret
-            )
-            if not connection.ok:
-                self.illegal_parameters(connection.message)
-                return
-            permissions = exchange_service.fetch_permissions(
-                self.form.provider.value, self.form.apiKey, self.form.apiSecret
-            )
+            await set_credentials(account, self.form.apiKey, self.form.apiSecret, self.form.passphrase)
         except (ExchangeCredentialsError, ExchangeRequestError) as exc:
             self.illegal_parameters(str(exc))
             return
-        ip_whitelist = (self.form.ipWhitelist or "").strip()
-
-        # 首个账户自动设为默认。
-        existing_count = await self.db.scalar(
-            select(ExchangeAccount.id).where(ExchangeAccount.user_id == int(self.checker.user_id)).limit(1)
-        )
-        account = ExchangeAccount(
-            user_id=int(self.checker.user_id),
-            name=name,
-            provider=self.form.provider,
-            status=ExchangeStatusEnum.CONNECTED,
-            permission=(
-                ExchangePermissionEnum.READ_TRADE
-                if not permissions.can_withdraw
-                else ExchangePermissionEnum.READ_TRADE_WITHDRAW
-            ),
-            api_key_mask=_mask_api_key(self.form.apiKey),
-            api_key_cipher=encrypt_text(self.form.apiKey.strip()),
-            api_secret_cipher=encrypt_text(self.form.apiSecret.strip()),
-            ip_whitelist=ip_whitelist,
-            is_default=existing_count is None,
-            withdraw_disabled=not permissions.can_withdraw,
-            ip_whitelist_enabled=bool(ip_whitelist) or permissions.ip_whitelisted,
-            trade_only=permissions.can_trade and not permissions.can_withdraw,
-        )
+        await self.db.scalar(select(User.id).where(User.id == user_id).with_for_update())
+        if await self._duplicate_key(account, self.form.apiKey):
+            self.illegal_parameters("该密钥已绑定，请刷新列表并编辑原账户")
+            return
+        existing = await self.db.scalar(select(ExchangeAccount.id).where(ExchangeAccount.user_id == user_id).limit(1))
+        account.is_default = existing is None
         self.db.add(account)
+        await self.db.flush()
+        self.set_audit_resource_id(str(account.id))
         await self.db.commit()
         await self.db.refresh(account)
         self.operating_successfully(_build_account_data(account))
@@ -218,6 +241,10 @@ class CreateExchangeAccountViewModel(_AuthedExchangeViewModel):
 
 class UpdateExchangeAccountViewModel(_AuthedExchangeViewModel):
     """更新交易所账户（重置凭证则重新掩码加密）。"""
+
+    audit_enabled = True
+    audit_resource = "exchange"
+    audit_action = AuditActionEnum.UPDATE
 
     def __init__(
         self,
@@ -245,15 +272,20 @@ class UpdateExchangeAccountViewModel(_AuthedExchangeViewModel):
                 self.illegal_parameters("账户名称不能为空")
                 return
             account.name = name
-        if self.form.apiKey is not None and self.form.apiKey.strip():
-            account.api_key_mask = _mask_api_key(self.form.apiKey)
-            account.api_key_cipher = encrypt_text(self.form.apiKey.strip())
-        if self.form.apiSecret is not None and self.form.apiSecret.strip():
-            account.api_secret_cipher = encrypt_text(self.form.apiSecret.strip())
+        if any((self.form.apiKey, self.form.apiSecret, self.form.passphrase)):
+            if await self._duplicate_key(account, self.form.apiKey or ""):
+                self.illegal_parameters("该密钥已绑定，请检查其他账户")
+                return
+            if not await _can_rotate(self.db, account):
+                self.illegal_parameters("请先停止并确认所有绑定机器人的实例已关闭，再更换密钥")
+                return
+            try:
+                await set_credentials(account, self.form.apiKey or "", self.form.apiSecret or "", self.form.passphrase)
+            except (ExchangeCredentialsError, ExchangeRequestError) as exc:
+                self.illegal_parameters(str(exc))
+                return
         if self.form.ipWhitelist is not None:
-            ip_whitelist = self.form.ipWhitelist.strip()
-            account.ip_whitelist = ip_whitelist
-            account.ip_whitelist_enabled = bool(ip_whitelist)
+            account.ip_whitelist = self.form.ipWhitelist.strip()
 
         await self.db.commit()
         await self.db.refresh(account)
@@ -262,6 +294,10 @@ class UpdateExchangeAccountViewModel(_AuthedExchangeViewModel):
 
 class DeleteExchangeAccountViewModel(_AuthedExchangeViewModel):
     """删除交易所账户（连带加密凭证）。"""
+
+    audit_enabled = True
+    audit_resource = "exchange"
+    audit_action = AuditActionEnum.DELETE
 
     def __init__(
         self,
@@ -311,6 +347,10 @@ class DeleteExchangeAccountViewModel(_AuthedExchangeViewModel):
 class TestExchangeConnectionViewModel(_AuthedExchangeViewModel):
     """连接测试（不改库，仅返回 service 结果）。"""
 
+    audit_enabled = True
+    audit_resource = "exchange"
+    audit_action = AuditActionEnum.UPDATE
+
     def __init__(
         self,
         request: Request,
@@ -329,16 +369,18 @@ class TestExchangeConnectionViewModel(_AuthedExchangeViewModel):
             self.not_found("交易所账户不存在")
             return
 
-        credentials = _decrypt_credentials(account)
+        credentials = decrypt_credentials(account)
         if credentials is None:
             self.operating_failed(_CREDENTIALS_UNAVAILABLE)
             return
-        result = exchange_service.test_connection(str(account.provider), *credentials)
+        result = await asyncio.to_thread(exchange_service.test_connection, str(account.provider), *credentials)
+        if result.permissions:
+            apply_permissions(account, result.permissions)
         account.status = ExchangeStatusEnum.CONNECTED if result.ok else ExchangeStatusEnum.ERROR
         await self.db.commit()
         if not result.ok:
             notify(self.request, account.user_id, "api_key", "exchange", account.id, "请检查交易账户连接和密钥权限")
-        self.operating_successfully(_build_connection_response(result))
+        self.operating_successfully(_build_connection_response(result, account))
 
 
 class TestRawExchangeConnectionViewModel(_AuthedExchangeViewModel):
@@ -361,8 +403,12 @@ class TestRawExchangeConnectionViewModel(_AuthedExchangeViewModel):
             self.illegal_parameters("API Key 与 Secret 不能为空")
             return
         try:
-            result = exchange_service.test_connection(
-                self.form.provider.value, self.form.apiKey, self.form.apiSecret
+            result = await asyncio.to_thread(
+                exchange_service.test_connection,
+                self.form.provider.value,
+                self.form.apiKey,
+                self.form.apiSecret,
+                self.form.passphrase,
             )
         except ExchangeCredentialsError as exc:
             self.illegal_parameters(str(exc))
@@ -372,6 +418,10 @@ class TestRawExchangeConnectionViewModel(_AuthedExchangeViewModel):
 
 class SyncExchangeBalanceViewModel(_AuthedExchangeViewModel):
     """同步余额（service 拉取后回写缓存）。"""
+
+    audit_enabled = True
+    audit_resource = "exchange"
+    audit_action = AuditActionEnum.UPDATE
 
     def __init__(
         self,
@@ -391,16 +441,16 @@ class SyncExchangeBalanceViewModel(_AuthedExchangeViewModel):
             self.not_found("交易所账户不存在")
             return
 
-        credentials = _decrypt_credentials(account)
+        credentials = decrypt_credentials(account)
         if credentials is None:
             self.operating_failed(_CREDENTIALS_UNAVAILABLE)
             return
         try:
-            balance = exchange_service.fetch_balance(str(account.provider), *credentials)
+            balance = await asyncio.to_thread(exchange_service.fetch_balance, str(account.provider), *credentials)
         except (ExchangeCredentialsError, ExchangeRequestError) as exc:
             self.operating_failed(str(exc))
             return
-        synced_at = balance.synced_at.strftime("%Y-%m-%d %H:%M")
+        synced_at = balance.synced_at.isoformat(timespec="seconds")
         account.balance_usdt = balance.total_usdt
         account.last_synced_at = synced_at
         await self.db.commit()
@@ -436,12 +486,14 @@ class GetExchangePermissionViewModel(_AuthedExchangeViewModel):
             self.not_found("交易所账户不存在")
             return
 
-        credentials = _decrypt_credentials(account)
+        credentials = decrypt_credentials(account)
         if credentials is None:
             self.operating_failed(_CREDENTIALS_UNAVAILABLE)
             return
         try:
-            permissions = exchange_service.fetch_permissions(str(account.provider), *credentials)
+            permissions = await asyncio.to_thread(
+                exchange_service.fetch_permissions, str(account.provider), *credentials
+            )
         except (ExchangeCredentialsError, ExchangeRequestError) as exc:
             self.operating_failed(str(exc))
             return
@@ -458,6 +510,10 @@ class GetExchangePermissionViewModel(_AuthedExchangeViewModel):
 
 class SetDefaultExchangeAccountViewModel(_AuthedExchangeViewModel):
     """设为默认交易所（互斥：取消同用户其它默认）。"""
+
+    audit_enabled = True
+    audit_resource = "exchange"
+    audit_action = AuditActionEnum.UPDATE
 
     def __init__(
         self,
@@ -496,10 +552,12 @@ class SetDefaultExchangeAccountViewModel(_AuthedExchangeViewModel):
 
 def _build_connection_response(
     result: exchange_service.ExchangeConnectionResult,
+    account: ExchangeAccount | None = None,
 ) -> ExchangeConnectionTestResponseData:
     return ExchangeConnectionTestResponseData(
         ok=result.ok,
         latencyMs=result.latency_ms,
         message=result.message,
         permissionSafe=result.permission_safe,
+        account=_build_account_data(account) if account else None,
     )

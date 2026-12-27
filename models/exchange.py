@@ -21,7 +21,7 @@ __all__ = (
 
 
 class ExchangeProviderEnum(StrEnum):
-    """支持的交易所（与前端 Binance / Bybit / OKX 对齐，OKX 即将开放）。"""
+    """支持的交易所（与前端 Binance / Bybit / OKX 对齐）。"""
 
     BINANCE = "binance"
     BYBIT = "bybit"

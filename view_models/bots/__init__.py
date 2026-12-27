@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from forms.bot import BotActionForm, BotCreateForm, BotSettingsUpdateForm, BotUpdateForm
 from libs.auth.permissions import PermissionChecker
 from libs.crypto import decrypt_text, encrypt_text
+from libs.exchange_accounts import decrypt_credentials, live_permissions_verified
 from libs.integrations import freqtrade as freqtrade_service
 from libs.integrations.freqtrade import FreqtradeUnavailableError
 from libs.notification_events import notify
@@ -188,6 +189,7 @@ def _build_instance_env(
     *,
     exchange_key: str | None,
     exchange_secret: str | None,
+    exchange_password: str | None = None,
     api_username: str,
     api_password: str,
 ) -> dict[str, str]:
@@ -228,6 +230,8 @@ def _build_instance_env(
     if is_live and exchange_key and exchange_secret:
         env["FREQTRADE__EXCHANGE__KEY"] = exchange_key
         env["FREQTRADE__EXCHANGE__SECRET"] = exchange_secret
+        if exchange_password and account.provider == "okx":
+            env["FREQTRADE__EXCHANGE__PASSWORD"] = exchange_password
     return env
 
 
@@ -406,7 +410,7 @@ class CreateBotViewModel(_AuthedBotViewModel):
             return
 
         # 归属校验：交易所账户与策略必须属于当前用户（策略允许内置）。
-        exchange = await self.db.get(ExchangeAccount, self.form.exchangeAccountId)
+        exchange = await self.db.get(ExchangeAccount, self.form.exchangeAccountId, with_for_update=True)
         if exchange is None or exchange.user_id != user_id:
             self.illegal_parameters("交易所账户无效")
             return
@@ -640,6 +644,9 @@ class _BotLifecycleViewModel(_AuthedBotViewModel):
             return False
         if not await self._live_checks(bot):
             return False
+        if not await live_permissions_verified(account, bot.trade_mode):
+            self.forbidden("未能确认本次交易权限，请检查交易类型、密钥及提现权限")
+            return False
         two_factor = await _two_factor_state(self.db, user.id)
         if two_factor.get("requireForLiveActions", True):
             secret = decrypt_text(two_factor.get("secretCipher"))
@@ -692,21 +699,22 @@ class _BotLifecycleViewModel(_AuthedBotViewModel):
         if strategy is None or strategy.user_id not in (None, bot.user_id) or not strategy.freqtrade_class:
             self.illegal_parameters("该策略暂无可执行实现，无法启动实例")
             return
-        account = await self.db.get(ExchangeAccount, bot.exchange_account_id)
+        account = await self.db.get(ExchangeAccount, bot.exchange_account_id, with_for_update=True)
         if account is None or account.user_id != bot.user_id:
             self.illegal_parameters("绑定的交易所账户不存在")
             return
 
         exchange_key: str | None = None
         exchange_secret: str | None = None
+        exchange_password: str | None = None
         if bot.run_mode == BotRunModeEnum.LIVE:
             if not await self._check_live_gates(bot, account):
                 return
-            exchange_key = decrypt_text(account.api_key_cipher)
-            exchange_secret = decrypt_text(account.api_secret_cipher)
-            if not exchange_key or not exchange_secret:
+            auth = decrypt_credentials(account)
+            if not auth:
                 self.operating_failed(_CREDENTIALS_UNAVAILABLE)
                 return
+            exchange_key, exchange_secret, exchange_password = auth
 
         # 实例 api_server 凭证随启动重新生成，密码仅以密文留存。
         api_username = f"bot{bot.id}"
@@ -716,6 +724,7 @@ class _BotLifecycleViewModel(_AuthedBotViewModel):
             account,
             exchange_key=exchange_key,
             exchange_secret=exchange_secret,
+            exchange_password=exchange_password,
             api_username=api_username,
             api_password=api_password,
         )
@@ -873,7 +882,7 @@ class EnableBotLiveViewModel(_BotLifecycleViewModel):
                 self.illegal_parameters("请先停止机器人再切换模式")
                 return
         if self.form.enabled:
-            account = await self.db.get(ExchangeAccount, bot.exchange_account_id)
+            account = await self.db.get(ExchangeAccount, bot.exchange_account_id, with_for_update=True)
             if account is None or account.user_id != bot.user_id:
                 self.illegal_parameters("绑定的交易所账户不存在")
                 return

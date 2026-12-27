@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from forms.trade import CancelOrderForm
 from libs.auth.permissions import PermissionChecker
 from libs.crypto import decrypt_text
+from libs.exchange_accounts import live_permissions_verified
 from libs.handler.exceptions import AppServiceException
 from libs.integrations import freqtrade as ft
 from libs.logger import logger
@@ -408,7 +409,7 @@ class CancelOrderViewModel(_AuthedTradesViewModel):
         self.form = form
 
     async def _live_allowed(self, bot: Bot) -> bool:
-        account = await self.db.get(ExchangeAccount, bot.exchange_account_id)
+        account = await self.db.get(ExchangeAccount, bot.exchange_account_id, with_for_update=True)
         if (
             not bot.live_enabled
             or not account
@@ -416,6 +417,7 @@ class CancelOrderViewModel(_AuthedTradesViewModel):
             or account.status != ExchangeStatusEnum.CONNECTED
             or not account.withdraw_disabled
             or account.permission != ExchangePermissionEnum.READ_TRADE
+            or not await live_permissions_verified(account, bot.trade_mode)
         ):
             self.forbidden("请核对交易账户权限，并在交易所确认挂单")
             return False

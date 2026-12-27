@@ -13,18 +13,22 @@ __all__ = (
 
 
 class ExchangeAccountCreateForm(ApiFormModel):
-    name: str = Body(..., embed=True, description="账户名称，例如 主账户")
+    name: str = Body(..., embed=True, max_length=120, description="账户名称，例如 主账户")
     provider: ExchangeProviderEnum = Body(..., embed=True, description="交易所：binance / bybit / okx")
     apiKey: str = Body(..., embed=True, description="API Key（加密存储，不明文回显）")
     apiSecret: str = Body(..., embed=True, description="API Secret（加密存储，不明文回显）")
-    ipWhitelist: str | None = Body(None, embed=True, description="IP 白名单（可选），例如 10.0.0.0/24")
+    passphrase: str | None = Body(None, embed=True, description="OKX API 密码")
+    ipWhitelist: str | None = Body(
+        None, embed=True, max_length=255, description="IP 白名单备注（可选），例如 10.0.0.0/24"
+    )
 
 
 class ExchangeAccountUpdateForm(ApiFormModel):
-    name: str | None = Body(None, embed=True, description="账户名称")
+    name: str | None = Body(None, embed=True, max_length=120, description="账户名称")
     apiKey: str | None = Body(None, embed=True, description="新 API Key（留空则不更新）")
     apiSecret: str | None = Body(None, embed=True, description="新 API Secret（留空则不更新）")
-    ipWhitelist: str | None = Body(None, embed=True, description="IP 白名单")
+    passphrase: str | None = Body(None, embed=True, description="OKX API 密码")
+    ipWhitelist: str | None = Body(None, embed=True, max_length=255, description="IP 白名单备注")
 
 
 class ExchangeConnectionTestForm(ApiFormModel):
@@ -33,3 +37,4 @@ class ExchangeConnectionTestForm(ApiFormModel):
     provider: ExchangeProviderEnum = Body(..., embed=True, description="交易所：binance / bybit / okx")
     apiKey: str = Body(..., embed=True, description="API Key（仅用于本次测试）")
     apiSecret: str = Body(..., embed=True, description="API Secret（仅用于本次测试）")
+    passphrase: str | None = Body(None, embed=True, description="OKX API 密码")

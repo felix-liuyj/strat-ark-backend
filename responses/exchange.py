@@ -46,6 +46,7 @@ class ExchangeConnectionTestResponseData(ApiResponseModel):
     ok: bool = Field(..., description="连接是否正常")
     latencyMs: int = Field(..., description="握手延迟（毫秒）")
     message: str = Field(..., description="结果文案")
+    account: ExchangeAccountResponseData | None = Field(None, description="已保存账户的最新状态")
     permissionSafe: bool = Field(..., description="权限是否安全（未开启提现等）")
 
 
