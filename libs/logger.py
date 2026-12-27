@@ -2,8 +2,6 @@
 
 import json
 import logging
-import os
-import pathlib
 
 from configs import get_settings
 
@@ -37,11 +35,7 @@ def init_api_request_logger() -> logging.Logger:
     if request_logger.handlers:
         return request_logger
 
-    log_dir = pathlib.Path(__file__).resolve().parent.parent / "statics" / "logs"
-    os.makedirs(log_dir, exist_ok=True)
-    log_file_path = log_dir / "api-requests.log"
-
-    handler = logging.FileHandler(log_file_path, mode="a", encoding="utf-8")
+    handler = logging.StreamHandler()
     handler.setFormatter(JsonFormatter("%(message)s"))
     request_logger.addHandler(handler)
     request_logger.propagate = False

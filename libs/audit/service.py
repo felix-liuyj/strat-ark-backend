@@ -42,9 +42,9 @@ class AuditLogService:
     ) -> None:
         details: dict = {}
         if changes:
-            details["changes"] = changes
+            details["changes"] = AuditContext.sanitize_dict(changes)
         if metadata:
-            details.update(metadata)
+            details.update(AuditContext.sanitize_dict(metadata))
         try:
             async with new_async_session() as db:
                 prev = (await db.scalars(select(AuditLog.signature).order_by(AuditLog.id.desc()).limit(1))).first()
@@ -83,7 +83,7 @@ class AuditLogService:
                 db.add(row)
                 await db.commit()
         except Exception as exc:  # 审计失败绝不影响主流程
-            logger.error(f"Audit log persist failed: {exc}")
+            logger.error("审计写入失败 %s", type(exc).__name__)
 
     @staticmethod
     async def log_from_context(context: AuditContext) -> None:

@@ -21,3 +21,4 @@ deploy/
 docs/
 engines/
 docker-compose*.yml
+statics/logs/

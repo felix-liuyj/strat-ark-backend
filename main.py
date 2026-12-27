@@ -3,12 +3,9 @@ FastAPI application entry point.
 poetry run uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 """
 
-import os
-
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from starlette.staticfiles import StaticFiles
 from starlette.status import HTTP_401_UNAUTHORIZED, HTTP_403_FORBIDDEN, HTTP_500_INTERNAL_SERVER_ERROR
 
 from api import api_router
@@ -27,17 +24,12 @@ from libs.middlewares import ApiRequestLogRecordMiddleware
 
 app = FastAPI(
     title=get_settings().APP_NAME,
-    description="Backend scaffold API service.",
+    description="Strat Ark API",
     version="0.1.0",
     lifespan=lifespan,
     docs_url="/docs",
     redoc_url="/redoc",
 )
-
-static_path = get_settings().STATIC_DIR
-if not os.path.exists(static_path):
-    os.makedirs(static_path, exist_ok=True)
-app.mount(get_settings().STATIC_URL, StaticFiles(directory=static_path), name="statics")
 
 app.add_middleware(
     CORSMiddleware,

@@ -15,6 +15,19 @@ __all__ = (
 SENSITIVE_FIELDS = frozenset(
     {
         "password",
+        "oldPassword",
+        "passwordHash",
+        "authorization",
+        "cookie",
+        "apiSecret",
+        "secretCipher",
+        "passphrase",
+        "code",
+        "codeVerifier",
+        "challenge",
+        "totpCode",
+        "newPassword",
+        "otp",
         "token",
         "accessToken",
         "refreshToken",
@@ -45,25 +58,27 @@ class AuditContext:
     enabled: bool = True
 
     def set_changes(self, changes: dict | None) -> None:
-        self.changes = None if changes is None else self._sanitize_dict(changes)
+        self.changes = None if changes is None else self.sanitize_dict(changes)
 
     def add_metadata(self, key: str, value: object) -> None:
-        self.metadata.update({key: value})
+        self.metadata.update(self.sanitize_dict({key: value}))
 
     def mark_failed(self, error_message: str) -> None:
         self.status = AuditStatusEnum.FAILED
         self.error_message = error_message
 
-    def _sanitize_dict(self, data: dict) -> dict:
-        result: dict = {}
-        for key, value in data.items():
-            if key.lower() in {field_name.lower() for field_name in SENSITIVE_FIELDS}:
-                result.update({key: "***"})
-            elif isinstance(value, dict):
-                result.update({key: self._sanitize_dict(value)})
-            else:
-                result.update({key: value})
-        return result
+    @staticmethod
+    def sanitize_dict(data: dict) -> dict:
+        sensitive = {field.lower() for field in SENSITIVE_FIELDS}
+
+        def clean(value: object) -> object:
+            if isinstance(value, dict):
+                return AuditContext.sanitize_dict(value)
+            if isinstance(value, (list, tuple)):
+                return [clean(item) for item in value]
+            return value
+
+        return {k: "***" if str(k).replace("_", "").lower() in sensitive else clean(v) for k, v in data.items()}
 
 
 _audit_context_var: ContextVar[AuditContext | None] = ContextVar("audit_context", default=None)

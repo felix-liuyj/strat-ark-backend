@@ -41,7 +41,7 @@ class BaseViewModel:
 
     async def __aexit__(self, exc_type: type | None, exc_val: Exception | None, exc_tb: Any) -> bool:
         if exc_type and self._audit_context:
-            self._audit_context.mark_failed(str(exc_val))
+            self._audit_context.mark_failed(exc_type.__name__)
         await self._save_audit_log()
         await self.after()
         return False
@@ -54,7 +54,7 @@ class BaseViewModel:
             action=self.audit_action,
             resource=self.audit_resource,
             actor_type=ActorTypeEnum.SYSTEM,
-            endpoint=str(self.request.url.path),
+            endpoint=getattr(self.request.scope.get("route"), "path", None),
             method=self.request.method,
             ip_address=self.request.client.host if self.request.client else "",
             user_agent=self.request.headers.get("user-agent"),
